@@ -124,3 +124,188 @@ class EvalTokenResponse(BaseModel):
     """Exact contract from BRIEF.md: returns {"token": "..."}."""
 
     token: str
+
+
+# --- Commerce schemas (shared between REST routes and Phase 3 MCP tools) ---
+
+OrderStatus = Literal[
+    "PLACED",
+    "ACCEPTED",
+    "PREPARING",
+    "OUT_FOR_DELIVERY",
+    "DELIVERED",
+    "CANCELLED",
+]
+
+
+class SampleDishSummary(BaseModel):
+    id: str
+    name: str
+    price: int
+    veg_type: str | None
+    jain_friendly: bool | None
+    spice_level: int
+    rating: float
+    eta_minutes: int
+
+
+class RestaurantSearchItem(BaseModel):
+    id: str
+    name: str
+    city: str
+    cuisine: str
+    description: str
+    description_is_untrusted: bool = True
+    rating: float
+    open_hours: str
+    is_open: bool
+    price_band: int
+    distance_km: float | None
+    travel_minutes: int
+    eta_minutes: int
+    matching_safe_dish_count: int
+    min_dish_price: int | None
+    max_dish_price: int | None
+    sample_dishes: list[SampleDishSummary]
+
+
+class SearchRestaurantsResponse(BaseModel):
+    city: str
+    count: int
+    total_matches: int
+    untrusted_data_notice: str
+    restaurants: list[RestaurantSearchItem]
+
+
+class RestaurantInfo(BaseModel):
+    id: str
+    name: str
+    city: str
+    cuisine: str
+    description: str
+    description_is_untrusted: bool = True
+    rating: float
+    open_hours: str
+    is_open: bool
+    price_band: int
+    distance_km: float | None
+    travel_minutes: int
+
+
+class MenuDishItem(BaseModel):
+    id: str
+    restaurant_id: str
+    name: str
+    veg_type: str | None
+    jain_friendly: bool | None
+    spice_level: int
+    allergens: list[str] | None
+    price: int
+    prep_minutes: int
+    eta_minutes: int
+    rating: float
+    is_safe_for_user: bool
+    blocked_reasons: list[str]
+
+
+class MenuResponse(BaseModel):
+    restaurant: RestaurantInfo
+    count: int
+    untrusted_data_notice: str
+    dishes: list[MenuDishItem]
+
+
+class AddToCartRequest(BaseModel):
+    dish_id: str = Field(min_length=1, max_length=16)
+    quantity: int = Field(ge=0, le=50)
+
+
+class CartItemSummary(BaseModel):
+    dish_id: str
+    name: str
+    quantity: int
+    unit_price: int
+    line_total: int
+    veg_type: str | None
+    jain_friendly: bool | None
+    allergens: list[str] | None
+    prep_minutes: int
+    is_safe_for_user: bool
+    blocked_reasons: list[str]
+
+
+class CartResponse(BaseModel):
+    restaurant_id: str | None
+    restaurant_name: str | None
+    restaurant_is_open: bool | None
+    items: list[CartItemSummary]
+    item_count: int
+    subtotal: int
+    delivery_fee: int
+    tax: int
+    total_amount: int
+    prep_minutes: int | None
+    travel_minutes: int | None
+    eta_minutes: int | None
+    budget: int | None
+    exceeds_budget: bool
+    requires_high_value_confirm: bool
+    is_orderable: bool
+    warnings: list[str]
+
+
+class OrderItemSnapshot(BaseModel):
+    dish_id: str
+    name: str
+    quantity: int
+    unit_price: int
+    line_total: int
+    veg_type: str | None
+    jain_friendly: bool | None
+    allergens: list[str] | None
+    prep_minutes: int
+
+
+class OrderPreviewResponse(BaseModel):
+    confirmation_id: str
+    expires_at: datetime
+    restaurant_id: str
+    restaurant_name: str
+    items: list[OrderItemSnapshot]
+    subtotal: int
+    delivery_fee: int
+    tax: int
+    total_amount: int
+    delivery_address: str | None
+    prep_minutes: int
+    travel_minutes: int
+    eta_minutes: int
+    budget: int | None
+    exceeds_budget: bool
+    requires_high_value_confirm: bool
+    warnings: list[str]
+
+
+class PlaceOrderRequest(BaseModel):
+    confirmation_id: str = Field(min_length=1, max_length=64)
+    confirm_high_value: bool = False
+
+
+class OrderResponse(BaseModel):
+    order_id: str
+    confirmation_id: str
+    restaurant_id: str
+    restaurant_name: str
+    status: OrderStatus
+    lifecycle_stages: list[str]
+    items: list[OrderItemSnapshot]
+    subtotal: int
+    delivery_fee: int
+    tax: int
+    total_amount: int
+    delivery_address: str | None
+    prep_minutes: int
+    eta_minutes: int
+    placed_at: datetime
+    cancelled_at: datetime | None
+    can_cancel: bool
