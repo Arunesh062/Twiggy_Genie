@@ -45,7 +45,7 @@ class Settings(BaseSettings):
     test_database_url: str | None = None
 
     llm_provider: str = "gemini"
-    llm_model: str = "gemini-2.5-flash"
+    llm_model: str = "gemini-3.5-flash-lite"
     llm_api_key: str | None = None
 
     token_ttl_hours: int = 24
