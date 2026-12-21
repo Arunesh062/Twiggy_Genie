@@ -1,0 +1,71 @@
+"""Application configuration loaded from environment / repo-root .env."""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from pathlib import Path
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+from pydantic import field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_DATA_DIR = REPO_ROOT / "Data" / "1797832421911-twiggy_genie_v1" / "twiggy_genie_v1"
+
+
+def normalize_postgres_url(raw_url: str) -> str:
+    """Normalize postgres URLs to SQLAlchemy psycopg (v3) driver syntax."""
+    url = raw_url.strip()
+    if not url:
+        return url
+    if url.startswith("postgres://"):
+        url = "postgresql+psycopg://" + url[len("postgres://") :]
+    elif url.startswith("postgresql://"):
+        url = "postgresql+psycopg://" + url[len("postgresql://") :]
+
+    # Ensure Neon SSL default if omitted and host looks like Neon.
+    parts = urlsplit(url)
+    if parts.hostname and "neon.tech" in parts.hostname:
+        query = dict(parse_qsl(parts.query, keep_blank_values=True))
+        query.setdefault("sslmode", "require")
+        url = urlunsplit(parts._replace(query=urlencode(query)))
+    return url
+
+
+class Settings(BaseSettings):
+    """Typed app settings."""
+
+    model_config = SettingsConfigDict(
+        env_file=str(REPO_ROOT / ".env"),
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    database_url: str
+    test_database_url: str | None = None
+
+    llm_provider: str = "gemini"
+    llm_model: str = "gemini-2.5-flash"
+    llm_api_key: str | None = None
+
+    token_ttl_hours: int = 24
+    confirmation_ttl_minutes: int = 10
+    data_dir: Path = DEFAULT_DATA_DIR
+
+    @field_validator("database_url", mode="before")
+    @classmethod
+    def _normalize_db_url(cls, value: str) -> str:
+        return normalize_postgres_url(value)
+
+    @field_validator("test_database_url", mode="before")
+    @classmethod
+    def _normalize_test_db_url(cls, value: str | None) -> str | None:
+        if not value:
+            return None
+        return normalize_postgres_url(value)
+
+
+@lru_cache
+def get_settings() -> Settings:
+    """Cached settings singleton."""
+    return Settings()
