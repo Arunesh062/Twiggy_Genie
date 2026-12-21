@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
@@ -243,12 +243,26 @@ def place_order(
 
     now = _utcnow()
 
-    # Lock confirmation row scoped to the authenticated user.
+    # Serialize ALL place_order calls for the same user by locking the User row first.
+    # This prevents a race when a user previews the same cart twice and fires both
+    # confirmation_ids simultaneously (locking only confirmation rows would let both pass).
+    locked_user = session.scalar(
+        select(User).where(User.id == user.id).with_for_update()
+    )
+    if locked_user is None:
+        session.rollback()
+        raise CommerceError(
+            code="user_not_found",
+            message="Authenticated user no longer exists.",
+            status_code=401,
+        )
+
+    # Lock confirmation row scoped to the authenticated user (always after User lock).
     confirmation = session.scalar(
         select(OrderConfirmation)
         .where(
             OrderConfirmation.id == conf_uuid,
-            OrderConfirmation.user_id == user.id,
+            OrderConfirmation.user_id == locked_user.id,
         )
         .with_for_update()
     )
@@ -312,10 +326,11 @@ def place_order(
             status_code=409,
         )
 
-    # Atomically consume confirmation, create order, and clear user's cart.
+    # Atomically consume confirmation, void any other pending confirmations for this user
+    # (so double-previews can never be replayed), create order, and clear user's cart.
     confirmation.used_at = now
     order = Order(
-        user_id=user.id,
+        user_id=locked_user.id,
         restaurant_id=restaurant.id,
         confirmation_id=confirmation.id,
         items_snapshot=items_snapshot,
@@ -323,14 +338,24 @@ def place_order(
         delivery_fee=DELIVERY_FEE,
         tax=TAX_AMOUNT,
         total_amount=total_amount,
-        delivery_address=user.address,
+        delivery_address=locked_user.address,
         prep_minutes=max_prep,
         eta_minutes=eta_minutes,
         placed_at=now,
     )
     session.add(confirmation)
     session.add(order)
-    session.execute(delete(CartItem).where(CartItem.user_id == user.id))
+    session.execute(
+        update(OrderConfirmation)
+        .where(
+            OrderConfirmation.user_id == locked_user.id,
+            OrderConfirmation.id != confirmation.id,
+            OrderConfirmation.used_at.is_(None),
+            OrderConfirmation.expires_at > now,
+        )
+        .values(expires_at=now)
+    )
+    session.execute(delete(CartItem).where(CartItem.user_id == locked_user.id))
 
     try:
         session.commit()

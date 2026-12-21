@@ -52,6 +52,21 @@ class Settings(BaseSettings):
     confirmation_ttl_minutes: int = 10
     data_dir: Path = DEFAULT_DATA_DIR
 
+    # MCP transport security (comma-separated host/origin allowlists for /mcp).
+    mcp_enable_dns_rebinding_protection: bool = True
+    mcp_allowed_hosts: str = (
+        "127.0.0.1:*,localhost:*,[::1]:*,127.0.0.1,localhost,[::1],testserver"
+    )
+    mcp_allowed_origins: str = ""
+
+    @property
+    def parsed_mcp_allowed_hosts(self) -> list[str]:
+        return [h.strip() for h in self.mcp_allowed_hosts.split(",") if h.strip()]
+
+    @property
+    def parsed_mcp_allowed_origins(self) -> list[str]:
+        return [o.strip() for o in self.mcp_allowed_origins.split(",") if o.strip()]
+
     @field_validator("database_url", mode="before")
     @classmethod
     def _normalize_db_url(cls, value: str) -> str:
