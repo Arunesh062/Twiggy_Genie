@@ -1,0 +1,33 @@
+# Render Blueprint for Twiggy Genie backend (FastAPI + Streamable HTTP /mcp).
+# Note: plan: free spins down after 15 minutes of inactivity (~1 min cold start).
+# Switch to `starter` ($7/mo) for always-on hosting through 31 Jan with zero cold starts.
+services:
+  - type: web
+    name: twiggy-genie-api
+    runtime: docker
+    plan: free
+    region: singapore
+    branch: main
+    dockerContext: .
+    dockerfilePath: ./backend/Dockerfile
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: LLM_PROVIDER
+        value: gemini
+      - key: LLM_MODEL
+        value: gemini-2.5-flash
+      - key: LLM_API_KEY
+        sync: false
+      - key: TOKEN_TTL_HOURS
+        value: "24"
+      - key: MCP_ENABLE_DNS_REBINDING_PROTECTION
+        value: "true"
+      # Exact hostnames only (no *.onrender.com wildcards in MCP SDK v2.4).
+      # Example: twiggy-genie-api.onrender.com,twiggy-genie-api.onrender.com:*,127.0.0.1:*,localhost:*
+      - key: MCP_ALLOWED_HOSTS
+        sync: false
+      - key: MCP_ALLOWED_ORIGINS
+        sync: false

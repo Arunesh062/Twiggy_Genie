@@ -1,0 +1,11 @@
+# Railway deployment config for Twiggy Genie backend.
+# Hobby plan ($5/mo incl. $5 usage credit) stays always-on with zero sleep.
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "backend/Dockerfile"
+
+[deploy]
+healthcheckPath = "/health"
+healthcheckTimeout = 60
+restartPolicyType = "ON_FAILURE"
+restartPolicyMaxRetries = 5

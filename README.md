@@ -50,11 +50,22 @@ This creates a fresh user with default city coordinates (for ETA calculations) a
    `search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`.
 
 ### Deployment Host Allowlist
-When deploying behind a public domain, add your host to `MCP_ALLOWED_HOSTS` in the environment (comma-separated), for example:
+MCP Python SDK v2.4 accepts **exact hostnames only** (wildcards like `*.onrender.com` do **not** match; `host:*` matches any port on that exact host). Set `MCP_ALLOWED_HOSTS` in your host's environment variables to include your deployed domain:
 ```bash
-MCP_ALLOWED_HOSTS=your-app.onrender.com,127.0.0.1:*,localhost:*
+MCP_ALLOWED_HOSTS=your-service.onrender.com,your-service.onrender.com:*,127.0.0.1:*,localhost:*
 ```
 Optional: set `MCP_ALLOWED_ORIGINS` for browser-based MCP clients.
+
+### Deploying the Backend (Render or Railway)
+Deployment configs are included at the repo root:
+- **`backend/Dockerfile`** + **`.dockerignore`** (shared by both hosts; never bundles `.env`).
+- **`render.yaml`** (Render Blueprint — `plan: free` sleeps after 15 min idle with ~1 min cold start; switch to `starter` for always-on).
+- **`railway.toml`** (Railway — Hobby `$5/mo` includes `$5` usage credit and stays always-on with zero sleep).
+
+After deploying, verify `/health`, `POST /api/eval/token`, and all 8 MCP tools on the live URL:
+```bash
+uv run --directory backend python scripts/verify_live.py https://your-deployed-url
+```
 
 ## Running Tests
 
