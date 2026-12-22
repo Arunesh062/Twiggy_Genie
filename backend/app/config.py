@@ -51,7 +51,8 @@ class Settings(BaseSettings):
     llm_max_retries: int = 3
     llm_retry_base_seconds: float = 1.0
     agent_max_steps: int = 8
-    mcp_internal_url: str = "http://127.0.0.1:8000/mcp"
+    # Leave empty to auto-resolve http://127.0.0.1:<listening-port>/mcp (works on Render/Railway/local).
+    mcp_internal_url: str | None = None
     port: int = 8000
 
     token_ttl_hours: int = 24

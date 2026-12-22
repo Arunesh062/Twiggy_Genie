@@ -575,6 +575,42 @@ def test_conversation_isolation_and_quota_error(live_agent_server) -> None:
     )
 
 
+def test_diagnostics_port_resolution_and_error_classification(monkeypatch) -> None:
+    from types import SimpleNamespace
+    from fastapi.testclient import TestClient
+    from app.agent.llm import _classify_llm_error
+    from app.api.chat import _resolve_loopback_mcp_url, set_chat_runtime_overrides
+
+    # Clear override so we test real env PORT=10000 resolution on public hosts like Render.
+    set_chat_runtime_overrides(mcp_url=None)
+    monkeypatch.setenv("PORT", "10000")
+    fake_req = SimpleNamespace(
+        url=SimpleNamespace(hostname="twiggy-genie-api-vueu.onrender.com", port=None),
+        scope={"server": ("0.0.0.0", 10000)},
+    )
+    assert _resolve_loopback_mcp_url(fake_req) == "http://127.0.0.1:10000/mcp"
+
+    # Error classification distinguishes auth, model not found, quota, unavailable.
+    code_auth, _, retry_auth = _classify_llm_error(Exception("401 API_KEY_INVALID"))
+    assert code_auth == "llm_auth_error" and retry_auth is False
+    code_404, _, retry_404 = _classify_llm_error(Exception("404 model not found"))
+    assert code_404 == "llm_model_not_found" and retry_404 is False
+    code_quota, _, retry_quota = _classify_llm_error(Exception("429 quota exceeded"))
+    assert code_quota == "llm_quota_exhausted" and retry_quota is False
+    code_503, _, retry_503 = _classify_llm_error(Exception("503 UNAVAILABLE"))
+    assert code_503 == "llm_unavailable" and retry_503 is True
+
+    # Diagnostics endpoint never leaks secrets.
+    app = create_app()
+    r = TestClient(app).get("/api/diagnostics")
+    assert r.status_code == 200
+    body = r.json()
+    assert "llm_model" in body and "llm_api_key_configured" in body
+    assert "llm_api_key" not in body and "database_url" not in body
+    raw = r.text.lower()
+    assert "postgresql://" not in raw and "aiza" not in raw
+
+
 def test_vague_request_and_multi_item_make_it_two_ask_without_mutating_cart(
     live_agent_server,
     db_session: Session,

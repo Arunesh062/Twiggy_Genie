@@ -154,6 +154,7 @@ export async function streamChatMessage(
     onEvent: (evt: StreamEvent) => void;
     onSlowStart?: () => void;
     signal?: AbortSignal;
+    timeoutMs?: number;
   }
 ): Promise<void> {
   const token = getStoredToken();
@@ -161,9 +162,29 @@ export async function streamChatMessage(
     throw new ApiError("Please log in to chat with Genie.", 401, "unauthorized");
   }
 
+  const timeoutMs = handlers.timeoutMs ?? 90_000;
+  const controller = new AbortController();
+  let timedOut = false;
+  const timeoutTimer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  const onExternalAbort = () => controller.abort();
+  handlers.signal?.addEventListener("abort", onExternalAbort);
+
   let wokeTimer: ReturnType<typeof setTimeout> | undefined = handlers.onSlowStart
     ? setTimeout(handlers.onSlowStart, 4500)
     : undefined;
+
+  const cleanupTimers = () => {
+    clearTimeout(timeoutTimer);
+    if (wokeTimer) {
+      clearTimeout(wokeTimer);
+      wokeTimer = undefined;
+    }
+    handlers.signal?.removeEventListener("abort", onExternalAbort);
+  };
 
   let res: Response;
   try {
@@ -177,10 +198,17 @@ export async function streamChatMessage(
         message: payload.message,
         conversation_id: payload.conversation_id || undefined,
       }),
-      signal: handlers.signal,
+      signal: controller.signal,
     });
   } catch (err) {
-    if (wokeTimer) clearTimeout(wokeTimer);
+    cleanupTimers();
+    if (timedOut) {
+      throw new ApiError(
+        "Genie took longer than 90 seconds to respond. The server may be waking up or overloaded — please retry.",
+        0,
+        "timeout"
+      );
+    }
     if ((err as Error)?.name === "AbortError") return;
     throw new ApiError(
       "Could not reach Genie right now. The server may still be waking up — please retry in a few seconds.",
@@ -195,6 +223,7 @@ export async function streamChatMessage(
   }
 
   if (!res.ok) {
+    cleanupTimers();
     let msg = `Chat request failed (${res.status})`;
     try {
       const body = await res.json();
@@ -207,6 +236,7 @@ export async function streamChatMessage(
 
   const reader = res.body?.getReader();
   if (!reader) {
+    cleanupTimers();
     throw new ApiError("Streaming is not supported by this browser.", 0);
   }
 
@@ -214,12 +244,16 @@ export async function streamChatMessage(
   let buffer = "";
   let currentEvent = "message";
   let dataLines: string[] = [];
+  let sawTerminal = false;
 
   const flush = () => {
     if (dataLines.length > 0) {
       const raw = dataLines.join("\n");
       try {
         const parsed = JSON.parse(raw) as Record<string, unknown>;
+        if (currentEvent === "done" || currentEvent === "error") {
+          sawTerminal = true;
+        }
         handlers.onEvent({ event: currentEvent, data: parsed });
       } catch {
         // ignore malformed keepalive chunk
@@ -229,21 +263,47 @@ export async function streamChatMessage(
     }
   };
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split(/\r?\n/);
-    buffer = lines.pop() ?? "";
-    for (const line of lines) {
-      if (line === "") {
-        flush();
-      } else if (line.startsWith("event:")) {
-        currentEvent = line.slice(6).trim();
-      } else if (line.startsWith("data:")) {
-        dataLines.push(line.slice(5).trimStart());
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() ?? "";
+      for (const line of lines) {
+        if (line === "") {
+          flush();
+        } else if (line.startsWith("event:")) {
+          currentEvent = line.slice(6).trim();
+        } else if (line.startsWith("data:")) {
+          dataLines.push(line.slice(5).trimStart());
+        }
       }
     }
+    flush();
+  } catch (err) {
+    if (timedOut) {
+      throw new ApiError(
+        "Genie timed out after 90 seconds before finishing its reply. Please retry.",
+        0,
+        "timeout"
+      );
+    }
+    if ((err as Error)?.name === "AbortError") return;
+    throw new ApiError(
+      "The reply stream was interrupted. Please retry your message.",
+      0,
+      "stream_interrupted"
+    );
+  } finally {
+    cleanupTimers();
   }
-  flush();
+
+  if (!sawTerminal) {
+    throw new ApiError(
+      "Genie stopped replying before finishing (stream ended unexpectedly). Please retry.",
+      0,
+      "stream_incomplete"
+    );
+  }
 }

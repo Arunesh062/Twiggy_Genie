@@ -91,10 +91,31 @@ class LLMProvider(Protocol):
     ) -> AsyncIterator[LLMStreamEvent]: ...
 
 
-def _is_rate_limit_or_quota_error(exc: Exception) -> tuple[bool, bool]:
-    """Return (is_retryable_rate_limit, is_hard_quota_exhausted)."""
+def _classify_llm_error(exc: Exception) -> tuple[str, str, bool]:
+    """Classify provider exceptions into (error_code, user_message, is_retryable)."""
     msg = str(exc).lower()
     code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+
+    is_auth = code in (401, 403) or any(
+        phrase in msg
+        for phrase in ("api_key_invalid", "invalid api key", "permission denied", "unauthenticated", "api key not valid")
+    )
+    if is_auth:
+        return (
+            "llm_auth_error",
+            "The AI model rejected the server's API key (authentication failed). Please check LLM_API_KEY.",
+            False,
+        )
+
+    is_not_found = code == 404 or any(
+        phrase in msg for phrase in ("not found", "model_not_found", "is not supported")
+    )
+    if is_not_found:
+        return (
+            "llm_model_not_found",
+            f"The configured AI model was not found ({exc}). Please check LLM_MODEL.",
+            False,
+        )
 
     is_hard_quota = any(
         phrase in msg
@@ -108,9 +129,27 @@ def _is_rate_limit_or_quota_error(exc: Exception) -> tuple[bool, bool]:
     )
     is_rate_limit = code in (429, 503, 504) or any(
         phrase in msg
-        for phrase in ("429", "resource_exhausted", "rate limit", "too many requests", "overloaded")
+        for phrase in ("429", "resource_exhausted", "rate limit", "too many requests", "overloaded", "unavailable")
     )
-    return (is_rate_limit, is_hard_quota)
+    if is_hard_quota:
+        return (
+            "llm_quota_exhausted",
+            "The AI model is out of quota. Please wait or check your billing/quota limits.",
+            False,
+        )
+    if code in (503, 504) or "unavailable" in msg or "overloaded" in msg:
+        return (
+            "llm_unavailable",
+            "The AI model is temporarily unavailable due to high demand. Please retry in a moment.",
+            True,
+        )
+    if is_rate_limit:
+        return (
+            "llm_quota_exhausted",
+            "The AI model is currently rate-limited. Please wait a moment and try again.",
+            True,
+        )
+    return ("llm_error", f"LLM request failed: {exc}", False)
 
 
 def _clean_json_schema_for_gemini(schema: dict[str, Any]) -> dict[str, Any]:
@@ -263,19 +302,18 @@ class GeminiProvider:
                 return
             except Exception as exc:
                 last_exc = exc
-                is_rate, is_hard_quota = _is_rate_limit_or_quota_error(exc)
+                err_code, err_msg, is_retryable = _classify_llm_error(exc)
                 if emitted_any:
+                    if is_retryable:
+                        raise LLMError(err_code, err_msg) from exc
                     raise LLMError("llm_stream_interrupted", f"LLM stream failed: {exc}") from exc
-                if is_rate and attempt < self._max_retries:
+                if is_retryable and attempt < self._max_retries:
                     delay = self._retry_base * (2**attempt) + random.uniform(0, 0.25)
                     await asyncio.sleep(delay)
                     continue
-                if is_rate or is_hard_quota:
-                    raise LLMQuotaError(
-                        "The AI model is currently rate-limited or out of quota. "
-                        "Please wait a moment and try again."
-                    ) from exc
-                raise LLMError("llm_error", f"LLM request failed: {exc}") from exc
+                if err_code == "llm_quota_exhausted":
+                    raise LLMQuotaError(err_msg) from exc
+                raise LLMError(err_code, err_msg) from exc
 
         raise LLMQuotaError(
             f"The AI model rate limit persisted after retries: {last_exc}"

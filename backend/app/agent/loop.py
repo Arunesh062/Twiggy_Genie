@@ -241,7 +241,10 @@ def _persist_message(
 def _resolve_mcp_url(explicit_url: str | None) -> str:
     if explicit_url:
         return explicit_url
-    return get_settings().mcp_internal_url
+    settings = get_settings()
+    if settings.mcp_internal_url:
+        return settings.mcp_internal_url
+    return f"http://127.0.0.1:{settings.port}/mcp"
 
 
 async def run_agent_turn(

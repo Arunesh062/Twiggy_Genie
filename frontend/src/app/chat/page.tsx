@@ -65,6 +65,7 @@ export default function ChatPage() {
   const [cartDrawerOpen, setCartDrawerOpen] = useState(false);
   const [slowNotice, setSlowNotice] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [lastFailedMessage, setLastFailedMessage] = useState<string | null>(null);
   const [pendingPreviewMsgId, setPendingPreviewMsgId] = useState<string | null>(null);
 
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -169,9 +170,12 @@ export default function ChatPage() {
     if (!text || streaming) return;
 
     setError(null);
+    setLastFailedMessage(null);
     setSlowNotice(false);
     setInput("");
     setStreaming(true);
+    let sawErrorEvent = false;
+    let sawText = false;
 
     const userMsgId = `u_${Date.now()}`;
     const assistantMsgId = `a_${Date.now() + 1}`;
@@ -202,8 +206,12 @@ export default function ChatPage() {
               if (typeof data.conversation_id === "string") {
                 setActiveConvId(data.conversation_id);
               }
+            } else if (event === "ping") {
+              // Keepalive heartbeat — nothing to render.
+              return;
             } else if (event === "text") {
               const delta = String(data.delta || "");
+              if (delta) sawText = true;
               setMessages((prev) =>
                 prev.map((m) =>
                   m.id === assistantMsgId ? { ...m, content: m.content + delta } : m
@@ -260,8 +268,10 @@ export default function ChatPage() {
               );
               setPendingPreviewMsgId(assistantMsgId);
             } else if (event === "error") {
+              sawErrorEvent = true;
               const code = String(data.code || "");
               const msg = String(data.message || "Something went wrong.");
+              setLastFailedMessage(text);
               setError(
                 code === "llm_quota_exhausted"
                   ? `Quota / rate limit reached: ${msg}`
@@ -271,6 +281,11 @@ export default function ChatPage() {
           },
         }
       );
+      if (!sawErrorEvent && !sawText) {
+        setMessages((prev) =>
+          prev.filter((m) => m.id !== assistantMsgId || m.content || m.tools.length > 0)
+        );
+      }
       loadConversations();
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
@@ -278,7 +293,11 @@ export default function ChatPage() {
         router.replace("/login");
         return;
       }
+      setLastFailedMessage(text);
       setError((err as Error).message || "Streaming error.");
+      setMessages((prev) =>
+        prev.filter((m) => m.id !== assistantMsgId || m.content || m.tools.length > 0)
+      );
     } finally {
       setStreaming(false);
       setSlowNotice(false);
@@ -472,10 +491,21 @@ export default function ChatPage() {
                 </p>
               )}
               {error && (
-                <p className="flex items-start gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
-                  <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                  <span>{error}</span>
-                </p>
+                <div className="flex items-start justify-between gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+                  <p className="flex items-start gap-2">
+                    <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    <span>{error}</span>
+                  </p>
+                  {lastFailedMessage && !streaming && (
+                    <button
+                      type="button"
+                      onClick={() => sendMessage(lastFailedMessage)}
+                      className="shrink-0 rounded-lg border border-red-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-red-700 transition hover:bg-red-100"
+                    >
+                      Retry
+                    </button>
+                  )}
+                </div>
               )}
             </div>
           )}

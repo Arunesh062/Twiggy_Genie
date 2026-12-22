@@ -1,8 +1,11 @@
-"""Genie streaming chat & conversation REST endpoints."""
+"""Genie streaming chat, diagnostics, and conversation REST endpoints."""
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
+import os
 import uuid
 from collections.abc import AsyncIterator, Callable
 from typing import Any
@@ -11,7 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.agent.llm import LLMProvider
@@ -21,8 +24,11 @@ from app.config import get_settings
 from app.db import get_db, get_session_factory
 from app.models import Conversation, ConversationMessage, User
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api", tags=["chat"])
 _bearer_scheme = HTTPBearer(auto_error=False)
+
+HEARTBEAT_INTERVAL_SECONDS = 5.0
 
 # Overridable hooks for tests (fake scripted LLM, test DB session factory, test MCP URL).
 _session_factory_getter: Callable[[], sessionmaker[Session]] = get_session_factory
@@ -52,15 +58,58 @@ def _encode_sse(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False, default=str)}\n\n"
 
 
-def _resolve_loopback_mcp_url(request: Request) -> str:
+def _resolve_loopback_mcp_url(request: Request | None = None) -> str:
     if _mcp_url_override:
         return _mcp_url_override
     settings = get_settings()
-    # Prefer the server's actual listening port when running single-process (e.g. Render/Railway).
-    port = request.url.port or settings.port
-    if request.url.hostname in ("127.0.0.1", "localhost", "::1"):
-        return f"http://127.0.0.1:{port}/mcp"
-    return settings.mcp_internal_url
+    if settings.mcp_internal_url:
+        return settings.mcp_internal_url
+
+    # On Render/Railway, $PORT holds the real bound port (e.g. 10000), NOT 8000.
+    env_port = os.environ.get("PORT", "").strip()
+    if env_port.isdigit():
+        return f"http://127.0.0.1:{int(env_port)}/mcp"
+
+    if request is not None:
+        server = request.scope.get("server")
+        if isinstance(server, tuple) and len(server) == 2 and isinstance(server[1], int) and server[1] > 0:
+            return f"http://127.0.0.1:{server[1]}/mcp"
+        if request.url.port:
+            return f"http://127.0.0.1:{request.url.port}/mcp"
+
+    return f"http://127.0.0.1:{settings.port}/mcp"
+
+
+def _format_exc_message(exc: BaseException) -> str:
+    """Extract a readable root error message from Exception or ExceptionGroup."""
+    if isinstance(exc, BaseExceptionGroup) and exc.exceptions:
+        return _format_exc_message(exc.exceptions[0])
+    return f"{type(exc).__name__}: {exc}"
+
+
+@router.get("/diagnostics")
+def diagnostics(request: Request) -> dict[str, Any]:
+    """Safe runtime diagnostics (NEVER exposes secrets, API keys, or DB URLs)."""
+    settings = get_settings()
+    db_ok = False
+    try:
+        factory = _session_factory_getter()
+        with factory() as session:
+            db_ok = session.execute(text("SELECT 1")).scalar() == 1
+    except Exception as exc:
+        logger.warning("Diagnostics DB check failed: %s", type(exc).__name__)
+
+    return {
+        "status": "ok" if db_ok else "degraded",
+        "llm_provider": settings.llm_provider,
+        "llm_model": settings.llm_model,
+        "llm_api_key_configured": bool(settings.llm_api_key and settings.llm_api_key.strip()),
+        "llm_base_url_configured": bool(settings.llm_base_url and settings.llm_base_url.strip()),
+        "database_connected": db_ok,
+        "mcp_internal_url": _resolve_loopback_mcp_url(request),
+        "cors_origins_count": len(settings.parsed_cors_allowed_origins),
+        "mcp_dns_rebinding_protection": settings.mcp_enable_dns_rebinding_protection,
+    }
 
 
 @router.post("/chat/stream")
@@ -81,22 +130,71 @@ async def chat_stream(
     factory = _session_factory_getter()
 
     async def event_generator() -> AsyncIterator[str]:
-        async for evt in run_agent_turn(
-            session_factory=factory,
-            user_id=user.id,
-            bearer_token=bearer_token,
-            message=payload.message,
-            conversation_id=payload.conversation_id,
-            mcp_url=mcp_url,
-            llm_provider=llm_provider,
-        ):
-            yield _encode_sse(evt["event"], evt["data"])
+        queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        terminal_seen = False
+
+        async def _producer() -> None:
+            try:
+                async for evt in run_agent_turn(
+                    session_factory=factory,
+                    user_id=user.id,
+                    bearer_token=bearer_token,
+                    message=payload.message,
+                    conversation_id=payload.conversation_id,
+                    mcp_url=mcp_url,
+                    llm_provider=llm_provider,
+                ):
+                    await queue.put(evt)
+            except BaseException as exc:
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                root_msg = _format_exc_message(exc)
+                logger.exception("Unhandled error in /api/chat/stream: %s", root_msg)
+                await queue.put(
+                    {
+                        "event": "error",
+                        "data": {
+                            "code": "agent_internal_error",
+                            "message": f"Genie hit an internal error: {root_msg}",
+                        },
+                    }
+                )
+            finally:
+                await queue.put(None)
+
+        task = asyncio.create_task(_producer())
+        try:
+            while True:
+                if await request.is_disconnected():
+                    task.cancel()
+                    break
+                try:
+                    item = await asyncio.wait_for(queue.get(), timeout=HEARTBEAT_INTERVAL_SECONDS)
+                except asyncio.TimeoutError:
+                    yield _encode_sse("ping", {"status": "working"})
+                    continue
+
+                if item is None:
+                    break
+                if item.get("event") in ("done", "error"):
+                    terminal_seen = True
+                yield _encode_sse(item["event"], item["data"])
+
+            if not terminal_seen:
+                yield _encode_sse("done", {"conversation_id": payload.conversation_id})
+        finally:
+            if not task.done():
+                task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, BaseException):
+                    pass
 
     return StreamingResponse(
         event_generator(),
         media_type="text/event-stream",
         headers={
-            "Cache-Control": "no-cache",
+            "Cache-Control": "no-cache, no-transform",
             "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
         },
