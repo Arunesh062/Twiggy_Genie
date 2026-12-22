@@ -517,10 +517,12 @@ def test_conversation_isolation_and_quota_error(live_agent_server) -> None:
     tok_a = httpx2.post(
         f"{base_url}/api/eval/token",
         json={"diet": "veg", "city": "Bengaluru"},
+        timeout=30.0,
     ).json()["token"]
     tok_b = httpx2.post(
         f"{base_url}/api/eval/token",
         json={"diet": "veg", "city": "Mumbai"},
+        timeout=30.0,
     ).json()["token"]
     ha = {"Authorization": f"Bearer {tok_a}"}
     hb = {"Authorization": f"Bearer {tok_b}"}

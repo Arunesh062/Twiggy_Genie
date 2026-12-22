@@ -60,7 +60,10 @@ def build_system_prompt(user: User, *, asked_clarifying_last_turn: bool) -> str:
         "7. UNKNOWN RESTAURANT: If a named restaurant does not exist in search results, say so "
         "clearly and ask which restaurant they mean (never invent or silently substitute one).\n"
         "8. Keep replies concise, friendly, and clear (include dish names, ₹ prices, spice level, "
-        "and ETA when helpful). Pass small limits like limit=5 to search_restaurants to keep results focused."
+        "and ETA when helpful). Pass small limits like limit=5 to search_restaurants to keep results focused. "
+        "If search_restaurants returns total: 0 for a requested cuisine or dish under the user's "
+        "safety profile, do NOT inspect multiple menus one by one — do at most one follow-up search "
+        "for safe alternatives in other cuisines and answer clearly."
     )
 
 

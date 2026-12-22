@@ -788,11 +788,59 @@ async def run_agent_turn(
                             )
                         yield _sse_event("text", {"delta": summary})
                     else:
-                        fallback = (
-                            "I ran into the maximum number of tool steps for this turn. "
-                            "Please try rephrasing or narrowing your request."
+                        # General recovery: make one final tool-less LLM call so the model
+                        # summarizes everything it already gathered instead of returning a dead-end error.
+                        final_text = ""
+                        messages.append(
+                            LLMMessage(
+                                role="user",
+                                content=(
+                                    "You have reached the tool limit for this turn. "
+                                    "Give a concise, helpful final answer based strictly on the "
+                                    "tool observations above (state clearly if nothing matched and "
+                                    "suggest safe alternatives from the observations)."
+                                ),
+                            )
                         )
-                        yield _sse_event("text", {"delta": fallback})
+                        try:
+                            async for evt in provider.stream_chat(
+                                system_prompt=system_prompt,
+                                messages=messages,
+                                tools=[],
+                            ):
+                                if evt.kind == "text" and evt.text_delta:
+                                    final_text += evt.text_delta
+                                    yield _sse_event("text", {"delta": evt.text_delta})
+                                elif evt.kind == "done":
+                                    total_prompt_tokens += evt.usage.prompt_tokens
+                                    total_output_tokens += evt.usage.output_tokens
+                                    total_tokens += evt.usage.total_tokens
+                        except LLMError:
+                            final_text = ""
+
+                        if not final_text.strip():
+                            fallback = (
+                                "I ran into the maximum number of tool steps for this turn. "
+                                "Please try rephrasing or narrowing your request."
+                            )
+                            final_text = fallback
+                            yield _sse_event("text", {"delta": fallback})
+
+                        with session_factory() as db:
+                            conv = db.get(Conversation, conv_id)
+                            assert conv is not None
+                            conv.asked_clarifying_last_turn = looks_like_clarifying_question(final_text)
+                            _persist_message(
+                                db,
+                                conv=conv,
+                                user_id=user_id,
+                                role="assistant",
+                                content=final_text,
+                                prompt_tokens=total_prompt_tokens,
+                                output_tokens=total_output_tokens,
+                                total_tokens=total_tokens,
+                                model=provider.model_name,
+                            )
 
                 yield _sse_event(
                     "usage",
