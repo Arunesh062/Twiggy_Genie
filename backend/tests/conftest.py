@@ -72,15 +72,19 @@ def db_session(test_engine: Engine) -> Session:
     try:
         yield session
     finally:
-        session.rollback()
-        session.execute(
-            text(
-                "TRUNCATE TABLE orders, order_confirmations, cart_items, auth_tokens, users "
-                "RESTART IDENTITY CASCADE"
-            )
-        )
-        session.commit()
+        try:
+            session.rollback()
+        except Exception:
+            pass
         session.close()
+        with test_engine.begin() as conn:
+            conn.execute(
+                text(
+                    "TRUNCATE TABLE conversation_messages, conversations, orders, "
+                    "order_confirmations, cart_items, auth_tokens, users "
+                    "RESTART IDENTITY CASCADE"
+                )
+            )
 
 
 @pytest.fixture()

@@ -22,6 +22,7 @@ def make_engine(database_url: str) -> Engine:
     return create_engine(
         normalized,
         pool_pre_ping=True,
+        pool_recycle=180,
         connect_args={"prepare_threshold": None},
     )
 

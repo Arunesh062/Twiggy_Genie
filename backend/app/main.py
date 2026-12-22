@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from starlette.routing import Route
 
 from app.api.auth import router as auth_router
+from app.api.chat import router as chat_router, set_chat_runtime_overrides
 from app.api.commerce import router as commerce_router
 from app.db import get_session_factory
 from app.mcp_server import build_mcp_asgi_app, mcp, set_session_factory_getter
@@ -21,8 +22,10 @@ def create_app(
 ) -> FastAPI:
     if session_factory_getter is not None:
         set_session_factory_getter(session_factory_getter)
+        set_chat_runtime_overrides(session_factory_getter=session_factory_getter)
     else:
         set_session_factory_getter(get_session_factory)
+        set_chat_runtime_overrides(session_factory_getter=get_session_factory)
 
     _inner_mcp_app, authed_mcp_app = build_mcp_asgi_app()
 
@@ -43,6 +46,7 @@ def create_app(
 
     app.include_router(auth_router)
     app.include_router(commerce_router)
+    app.include_router(chat_router)
 
     # Register both /mcp and /mcp/ directly (zero 307 trailing-slash redirects).
     app.router.routes.append(

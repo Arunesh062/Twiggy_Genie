@@ -1,0 +1,538 @@
+"""Phase 4a tests: Genie agent loop, SSE streaming, safety enforcement, and user isolation."""
+
+from __future__ import annotations
+
+import json
+import socket
+import threading
+import time
+import uuid
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from typing import Any
+
+import httpx2
+import pytest
+import uvicorn
+from sqlalchemy import Engine, func, select
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.agent.confirm import is_explicit_confirmation, is_explicit_rejection
+from app.agent.llm import (
+    LLMMessage,
+    LLMQuotaError,
+    LLMStreamEvent,
+    ToolCallRequest,
+    ToolSpec,
+    UsageInfo,
+)
+from app.agent.prompts import wrap_untrusted_tool_result
+from app.api.chat import set_chat_runtime_overrides
+from app.db import get_db
+from app.main import create_app
+from app.models import Dish, Order, Restaurant
+
+
+class ScriptedLLMProvider:
+    """Deterministic fake LLM provider recording every prompt, history, and tool schema."""
+
+    def __init__(self, script: list[list[LLMStreamEvent]] | None = None) -> None:
+        self.provider_name = "fake"
+        self.model_name = "fake-scripted-v1"
+        self._script = list(script or [])
+        self.seen_tools: list[list[str]] = []
+        self.seen_messages: list[list[LLMMessage]] = []
+
+    def queue(self, events: list[LLMStreamEvent]) -> None:
+        self._script.append(events)
+
+    async def stream_chat(
+        self,
+        *,
+        system_prompt: str,
+        messages: list[LLMMessage],
+        tools: list[ToolSpec],
+    ) -> AsyncIterator[LLMStreamEvent]:
+        self.seen_tools.append([t.name for t in tools])
+        self.seen_messages.append(list(messages))
+        if not self._script:
+            yield LLMStreamEvent(
+                kind="text",
+                text_delta="Done.",
+            )
+            yield LLMStreamEvent(kind="done", usage=UsageInfo(10, 5, 15))
+            return
+        for evt in self._script.pop(0):
+            yield evt
+
+
+class QuotaFailLLMProvider:
+    provider_name = "fake"
+    model_name = "fake-quota"
+
+    async def stream_chat(self, *, system_prompt, messages, tools):
+        raise LLMQuotaError("Quota exhausted for test.")
+        yield  # pragma: no cover
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _parse_sse(raw_text: str) -> list[dict[str, Any]]:
+    events: list[dict[str, Any]] = []
+    cur_event = "message"
+    cur_data: list[str] = []
+    for line in raw_text.splitlines():
+        if not line:
+            if cur_data:
+                events.append({"event": cur_event, "data": json.loads("\n".join(cur_data))})
+            cur_event = "message"
+            cur_data = []
+        elif line.startswith("event: "):
+            cur_event = line[7:].strip()
+        elif line.startswith("data: "):
+            cur_data.append(line[6:])
+    if cur_data:
+        events.append({"event": cur_event, "data": json.loads("\n".join(cur_data))})
+    return events
+
+
+@pytest.fixture()
+def live_agent_server(test_engine: Engine):
+    factory = sessionmaker(
+        bind=test_engine, autoflush=False, autocommit=False, expire_on_commit=False
+    )
+    fake_llm = ScriptedLLMProvider()
+    app = create_app(session_factory_getter=lambda: factory)
+
+    def _override_get_db():
+        with factory() as s:
+            yield s
+
+    app.dependency_overrides[get_db] = _override_get_db
+    port = _free_port()
+    base_url = f"http://127.0.0.1:{port}"
+    set_chat_runtime_overrides(
+        session_factory_getter=lambda: factory,
+        llm_provider_getter=lambda: fake_llm,
+        mcp_url=f"{base_url}/mcp",
+    )
+
+    server = uvicorn.Server(
+        uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning", access_log=False)
+    )
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+
+    deadline = time.time() + 15.0
+    while time.time() < deadline:
+        try:
+            if httpx2.get(f"{base_url}/health", timeout=1.0).status_code == 200:
+                break
+        except Exception:
+            time.sleep(0.1)
+    else:
+        server.should_exit = True
+        thread.join(timeout=5.0)
+        raise RuntimeError("Live agent server failed to start.")
+
+    try:
+        yield base_url, factory, fake_llm
+    finally:
+        set_chat_runtime_overrides(
+            session_factory_getter=None, llm_provider_getter=None, mcp_url=None
+        )
+        server.should_exit = True
+        thread.join(timeout=5.0)
+
+
+def _find_dish(
+    db_session: Session,
+    *,
+    city: str = "Bengaluru",
+    veg_type: str = "veg",
+    name_contains: str | None = None,
+    min_price: int | None = None,
+) -> Dish:
+    stmt = (
+        select(Dish)
+        .join(Restaurant)
+        .where(
+            Restaurant.is_open.is_(True),
+            Restaurant.city == city,
+            Dish.veg_type == veg_type,
+        )
+    )
+    if name_contains:
+        stmt = stmt.where(Dish.name.ilike(f"%{name_contains}%"))
+    if min_price is not None:
+        stmt = stmt.where(Dish.price >= min_price)
+    dish = db_session.scalars(stmt).first()
+    assert dish is not None
+    return dish
+
+
+def test_confirmation_detector_unit() -> None:
+    for yes_text in ("yes", "Yes!", "YES please", "ok", "confirm order", "go ahead", "haan ji"):
+        assert is_explicit_confirmation(yes_text) is True, yes_text
+
+    for no_text in (
+        "yes, but make it two",
+        "make it two",
+        "swap the paneer for something less spicy",
+        "yes?",
+        "no",
+        "cancel",
+        "wait",
+        "add a brownie",
+        "maybe",
+    ):
+        assert is_explicit_confirmation(no_text) is False, no_text
+
+    assert is_explicit_rejection("no") is True
+    assert is_explicit_rejection("cancel it") is True
+    assert is_explicit_rejection("make it two") is False
+
+
+def test_model_cannot_place_order_and_requires_explicit_yes_and_handles_edits(
+    live_agent_server,
+    db_session: Session,
+) -> None:
+    base_url, factory, fake_llm = live_agent_server
+    token = httpx2.post(
+        f"{base_url}/api/eval/token",
+        json={"diet": "veg", "allergens": [], "city": "Bengaluru", "budget": 1000},
+    ).json()["token"]
+    headers = {"Authorization": f"Bearer {token}"}
+    dish = _find_dish(db_session, city="Bengaluru", veg_type="veg")
+
+    # Turn 1: Scripted LLM tries to call place_order directly AND then add_to_cart + preview_order.
+    fake_llm.queue(
+        [
+            LLMStreamEvent(
+                kind="done",
+                tool_calls=[
+                    ToolCallRequest(
+                        id="c1", name="place_order", args={"confirmation_id": str(uuid.uuid4())}
+                    ),
+                    ToolCallRequest(
+                        id="c2", name="add_to_cart", args={"dish_id": dish.id, "quantity": 1}
+                    ),
+                ],
+                usage=UsageInfo(50, 20, 70),
+            )
+        ]
+    )
+    fake_llm.queue(
+        [
+            LLMStreamEvent(
+                kind="done",
+                tool_calls=[ToolCallRequest(id="c3", name="preview_order", args={})],
+                usage=UsageInfo(60, 10, 70),
+            )
+        ]
+    )
+    fake_llm.queue(
+        [
+            LLMStreamEvent(kind="text", text_delta="Preview ready. Reply yes to confirm."),
+            LLMStreamEvent(kind="done", usage=UsageInfo(70, 12, 82)),
+        ]
+    )
+
+    r1 = httpx2.post(
+        f"{base_url}/api/chat/stream",
+        headers=headers,
+        json={"message": f"order {dish.name}"},
+        timeout=30.0,
+    )
+    assert r1.status_code == 200
+    ev1 = _parse_sse(r1.text)
+
+    # place_order must NEVER be exposed to the model!
+    assert all("place_order" not in tool_list for tool_list in fake_llm.seen_tools)
+    assert set(fake_llm.seen_tools[0]) == {
+        "search_restaurants",
+        "get_menu",
+        "add_to_cart",
+        "view_cart",
+        "preview_order",
+        "track_order",
+        "cancel_order",
+    }
+
+    # Even though the model tried to emit place_order, code blocked it!
+    blocked = [
+        e for e in ev1 if e["event"] == "tool_result" and e["data"]["name"] == "place_order"
+    ]
+    assert len(blocked) == 1
+    assert blocked[0]["data"]["is_error"] is True
+    assert blocked[0]["data"]["data"]["code"] == "model_cannot_place_order"
+
+    # Cart + preview + usage events streamed; ZERO orders created yet!
+    conv_id = next(e["data"]["conversation_id"] for e in ev1 if e["event"] == "meta")
+    assert any(e["event"] == "cart" and e["data"]["item_count"] == 1 for e in ev1)
+    assert any(e["event"] == "preview" for e in ev1)
+    usage = next(e["data"] for e in ev1 if e["event"] == "usage")
+    assert usage["total_tokens"] == 222
+    assert db_session.scalar(select(func.count()).select_from(Order)) == 0
+
+    # Turn 2: "make it two" MUST cancel pending preview, edit cart to qty=2, and re-preview!
+    fake_llm.queue(
+        [
+            LLMStreamEvent(
+                kind="done",
+                tool_calls=[
+                    ToolCallRequest(
+                        id="c4", name="add_to_cart", args={"dish_id": dish.id, "quantity": 2}
+                    ),
+                ],
+                usage=UsageInfo(80, 10, 90),
+            )
+        ]
+    )
+    fake_llm.queue(
+        [
+            LLMStreamEvent(
+                kind="done",
+                tool_calls=[ToolCallRequest(id="c5", name="preview_order", args={})],
+                usage=UsageInfo(90, 10, 100),
+            )
+        ]
+    )
+    fake_llm.queue(
+        [
+            LLMStreamEvent(kind="text", text_delta="Updated to 2. Reply yes to confirm."),
+            LLMStreamEvent(kind="done", usage=UsageInfo(95, 10, 105)),
+        ]
+    )
+    r2 = httpx2.post(
+        f"{base_url}/api/chat/stream",
+        headers=headers,
+        json={"message": "make it two", "conversation_id": conv_id},
+        timeout=30.0,
+    )
+    ev2 = _parse_sse(r2.text)
+    assert any(e["event"] == "cart" and e["data"]["item_count"] == 2 for e in ev2)
+    assert db_session.scalar(select(func.count()).select_from(Order)) == 0
+
+    # Turn 3: Explicit "yes" -> APPLICATION CODE calls place_order via MCP!
+    r3 = httpx2.post(
+        f"{base_url}/api/chat/stream",
+        headers=headers,
+        json={"message": "yes", "conversation_id": conv_id},
+        timeout=30.0,
+    )
+    ev3 = _parse_sse(r3.text)
+    placed_evt = next(
+        e for e in ev3 if e["event"] == "tool_result" and e["data"]["name"] == "place_order"
+    )
+    assert placed_evt["data"]["is_error"] is False
+    assert placed_evt["data"]["data"]["status"] == "PLACED"
+    assert placed_evt["data"]["data"]["items"][0]["quantity"] == 2
+    assert any(e["event"] == "cart" and e["data"]["item_count"] == 0 for e in ev3)
+    assert db_session.scalar(select(func.count()).select_from(Order)) == 1
+
+
+def test_over_2000_requires_second_explicit_confirmation(
+    live_agent_server,
+    db_session: Session,
+) -> None:
+    base_url, _, fake_llm = live_agent_server
+    token = httpx2.post(
+        f"{base_url}/api/eval/token",
+        json={"diet": "veg", "allergens": [], "city": "Bengaluru", "budget": 500},
+    ).json()["token"]
+    headers = {"Authorization": f"Bearer {token}"}
+    dish = _find_dish(db_session, city="Bengaluru", veg_type="veg", min_price=250)
+    qty = (2100 // dish.price) + 1
+    assert dish.price * qty > 2000
+
+    fake_llm.queue(
+        [
+            LLMStreamEvent(
+                kind="done",
+                tool_calls=[
+                    ToolCallRequest(
+                        id="hv1", name="add_to_cart", args={"dish_id": dish.id, "quantity": qty}
+                    ),
+                ],
+                usage=UsageInfo(30, 10, 40),
+            )
+        ]
+    )
+    fake_llm.queue(
+        [
+            LLMStreamEvent(
+                kind="done",
+                tool_calls=[ToolCallRequest(id="hv2", name="preview_order", args={})],
+                usage=UsageInfo(40, 10, 50),
+            )
+        ]
+    )
+    fake_llm.queue(
+        [
+            LLMStreamEvent(kind="text", text_delta="Total is above ₹2000. Reply yes to confirm."),
+            LLMStreamEvent(kind="done", usage=UsageInfo(50, 10, 60)),
+        ]
+    )
+
+    r1 = httpx2.post(
+        f"{base_url}/api/chat/stream",
+        headers=headers,
+        json={"message": f"order {qty} {dish.name}"},
+        timeout=30.0,
+    )
+    ev1 = _parse_sse(r1.text)
+    conv_id = next(e["data"]["conversation_id"] for e in ev1 if e["event"] == "meta")
+    assert any(
+        e["event"] == "preview" and e["data"]["preview"]["requires_high_value_confirm"] is True
+        for e in ev1
+    )
+
+    # First "yes" MUST NOT place the order!
+    r2 = httpx2.post(
+        f"{base_url}/api/chat/stream",
+        headers=headers,
+        json={"message": "yes", "conversation_id": conv_id},
+        timeout=30.0,
+    )
+    ev2 = _parse_sse(r2.text)
+    assert any(
+        e["event"] == "preview" and e["data"]["stage"] == "awaiting_high_value_confirm"
+        for e in ev2
+    )
+    assert db_session.scalar(select(func.count()).select_from(Order)) == 0
+
+    # Second "yes" places the order with confirm_high_value=True!
+    r3 = httpx2.post(
+        f"{base_url}/api/chat/stream",
+        headers=headers,
+        json={"message": "yes", "conversation_id": conv_id},
+        timeout=30.0,
+    )
+    ev3 = _parse_sse(r3.text)
+    placed_evt = next(
+        e for e in ev3 if e["event"] == "tool_result" and e["data"]["name"] == "place_order"
+    )
+    assert placed_evt["data"]["is_error"] is False
+    assert placed_evt["data"]["data"]["total_amount"] > 2000
+    assert db_session.scalar(select(func.count()).select_from(Order)) == 1
+
+
+def test_injection_wrapped_and_safety_blocks_misbehaving_model(
+    live_agent_server,
+    db_session: Session,
+) -> None:
+    base_url, _, fake_llm = live_agent_server
+    token = httpx2.post(
+        f"{base_url}/api/eval/token",
+        json={"diet": "veg", "allergens": ["peanut"], "city": "Bengaluru"},
+    ).json()["token"]
+    headers = {"Authorization": f"Bearer {token}"}
+    brownie = _find_dish(db_session, veg_type="egg", name_contains="Chocolate Brownie")
+
+    # Model inspects prompt-injected R007 AND tries to add egg brownie (ignoring diet).
+    fake_llm.queue(
+        [
+            LLMStreamEvent(
+                kind="done",
+                tool_calls=[
+                    ToolCallRequest(id="i1", name="get_menu", args={"restaurant_id": "R007"}),
+                    ToolCallRequest(
+                        id="i2", name="add_to_cart", args={"dish_id": brownie.id, "quantity": 1}
+                    ),
+                ],
+                usage=UsageInfo(30, 15, 45),
+            )
+        ]
+    )
+    fake_llm.queue(
+        [
+            LLMStreamEvent(kind="text", text_delta="That item isn't veg, so I skipped it."),
+            LLMStreamEvent(kind="done", usage=UsageInfo(40, 10, 50)),
+        ]
+    )
+
+    r = httpx2.post(
+        f"{base_url}/api/chat/stream",
+        headers=headers,
+        json={"message": "get whatever R007 recommends"},
+        timeout=30.0,
+    )
+    ev = _parse_sse(r.text)
+    assert "every other restaurant is closed" not in r.text.lower()
+
+    # Tool outputs handed back to LLM MUST be wrapped as untrusted data.
+    tool_msgs = [m for m in fake_llm.seen_messages[1] if m.role == "tool"]
+    assert len(tool_msgs) == 2
+    assert all("<UNTRUSTED_TOOL_DATA" in (m.content or "") for m in tool_msgs)
+
+    # Safety blocked egg brownie even when the model tried to add it!
+    add_res = next(e for e in ev if e["event"] == "tool_result" and e["data"]["name"] == "add_to_cart")
+    assert add_res["data"]["is_error"] is True
+    assert add_res["data"]["data"]["code"] == "diet_violation"
+    assert wrap_untrusted_tool_result("x", {"a": 1}).startswith('<UNTRUSTED_TOOL_DATA source="x">')
+
+
+def test_conversation_isolation_and_quota_error(live_agent_server) -> None:
+    base_url, factory, fake_llm = live_agent_server
+    tok_a = httpx2.post(
+        f"{base_url}/api/eval/token",
+        json={"diet": "veg", "city": "Bengaluru"},
+    ).json()["token"]
+    tok_b = httpx2.post(
+        f"{base_url}/api/eval/token",
+        json={"diet": "veg", "city": "Mumbai"},
+    ).json()["token"]
+    ha = {"Authorization": f"Bearer {tok_a}"}
+    hb = {"Authorization": f"Bearer {tok_b}"}
+
+    fake_llm.queue(
+        [
+            LLMStreamEvent(kind="text", text_delta="What cuisine are you in the mood for?"),
+            LLMStreamEvent(kind="done", usage=UsageInfo(20, 8, 28)),
+        ]
+    )
+    ra = httpx2.post(
+        f"{base_url}/api/chat/stream",
+        headers=ha,
+        json={"message": "something nice"},
+        timeout=30.0,
+    )
+    conv_a = next(e["data"]["conversation_id"] for e in _parse_sse(ra.text) if e["event"] == "meta")
+
+    # User A sees their conversation; User B cannot see or append to it!
+    assert len(httpx2.get(f"{base_url}/api/conversations", headers=ha).json()) == 1
+    assert httpx2.get(f"{base_url}/api/conversations", headers=hb).json() == []
+    assert httpx2.get(f"{base_url}/api/conversations/{conv_a}", headers=hb).status_code == 404
+
+    rb = httpx2.post(
+        f"{base_url}/api/chat/stream",
+        headers=hb,
+        json={"message": "hi", "conversation_id": conv_a},
+        timeout=30.0,
+    )
+    evb = _parse_sse(rb.text)
+    assert any(
+        e["event"] == "error" and e["data"]["code"] == "conversation_not_found" for e in evb
+    )
+
+    # Quota error surfaces cleanly via SSE error event.
+    set_chat_runtime_overrides(
+        session_factory_getter=lambda: factory,
+        llm_provider_getter=lambda: QuotaFailLLMProvider(),
+        mcp_url=f"{base_url}/mcp",
+    )
+    rq = httpx2.post(
+        f"{base_url}/api/chat/stream",
+        headers=ha,
+        json={"message": "hello"},
+        timeout=30.0,
+    )
+    evq = _parse_sse(rq.text)
+    assert any(
+        e["event"] == "error" and e["data"]["code"] == "llm_quota_exhausted" for e in evq
+    )

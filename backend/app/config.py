@@ -47,6 +47,12 @@ class Settings(BaseSettings):
     llm_provider: str = "gemini"
     llm_model: str = "gemini-3.5-flash-lite"
     llm_api_key: str | None = None
+    llm_base_url: str | None = None
+    llm_max_retries: int = 3
+    llm_retry_base_seconds: float = 1.0
+    agent_max_steps: int = 8
+    mcp_internal_url: str = "http://127.0.0.1:8000/mcp"
+    port: int = 8000
 
     token_ttl_hours: int = 24
     confirmation_ttl_minutes: int = 10
