@@ -17,7 +17,12 @@ import uvicorn
 from sqlalchemy import Engine, func, select
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.agent.confirm import is_explicit_confirmation, is_explicit_rejection
+from app.agent.confirm import (
+    is_explicit_confirmation,
+    is_explicit_rejection,
+    is_vague_request,
+    parse_ambiguous_quantity_edit,
+)
 from app.agent.llm import (
     LLMMessage,
     LLMQuotaError,
@@ -26,7 +31,7 @@ from app.agent.llm import (
     ToolSpec,
     UsageInfo,
 )
-from app.agent.prompts import wrap_untrusted_tool_result
+from app.agent.prompts import compact_tool_result, wrap_untrusted_tool_result
 from app.api.chat import set_chat_runtime_overrides
 from app.db import get_db
 from app.main import create_app
@@ -196,6 +201,40 @@ def test_confirmation_detector_unit() -> None:
     assert is_explicit_rejection("cancel it") is True
     assert is_explicit_rejection("make it two") is False
 
+    # Vague vs specific detection
+    assert is_vague_request("something nice") is True
+    assert is_vague_request("food please") is True
+    assert is_vague_request("spicy veg under 300") is False
+    assert is_vague_request("make it two") is False
+    assert is_vague_request("yes") is False
+
+    # Quantity-only edit detection
+    assert parse_ambiguous_quantity_edit("make it two") == 2
+    assert parse_ambiguous_quantity_edit("make it 3 please") == 3
+    assert parse_ambiguous_quantity_edit("make two paneer biryanis") is None
+
+    # Compact tool result preserves IDs, names, prices, spice, safety flags
+    big_menu = {
+        "restaurant": {
+            "id": "R001", "name": "Chaat Hub 1", "cuisine": "South Indian",
+            "is_open": True, "travel_minutes": 10, "rating": 4.7, "open_hours": "10-23",
+        },
+        "count": 20,
+        "dishes": [
+            {
+                "id": f"D{i:04d}", "name": f"Dish {i}", "price": 200 + i, "spice_level": i % 6,
+                "eta_minutes": 25, "veg_type": "veg", "jain_friendly": True, "rating": 4.5,
+                "allergens": ["dairy"], "prep_minutes": 15, "is_safe_for_user": True,
+                "blocked_reasons": [],
+            }
+            for i in range(20)
+        ],
+    }
+    compacted = compact_tool_result("get_menu", big_menu)
+    assert len(compacted["dishes"]) == 12
+    assert set(compacted["dishes"][0].keys()) == {"id", "name", "price", "spice", "eta", "veg", "jain", "safe"}
+    assert len(json.dumps(compacted)) < len(json.dumps(big_menu)) * 0.65
+
 
 def test_model_cannot_place_order_and_requires_explicit_yes_and_handles_edits(
     live_agent_server,
@@ -279,20 +318,18 @@ def test_model_cannot_place_order_and_requires_explicit_yes_and_handles_edits(
     assert usage["total_tokens"] == 222
     assert db_session.scalar(select(func.count()).select_from(Order)) == 0
 
-    # Turn 2: "make it two" MUST cancel pending preview, edit cart to qty=2, and re-preview!
-    fake_llm.queue(
-        [
-            LLMStreamEvent(
-                kind="done",
-                tool_calls=[
-                    ToolCallRequest(
-                        id="c4", name="add_to_cart", args={"dish_id": dish.id, "quantity": 2}
-                    ),
-                ],
-                usage=UsageInfo(80, 10, 90),
-            )
-        ]
+    # Turn 2: "make it two" with 1 item MUST cancel pending preview and edit cart to qty=2!
+    r2 = httpx2.post(
+        f"{base_url}/api/chat/stream",
+        headers=headers,
+        json={"message": "make it two", "conversation_id": conv_id},
+        timeout=30.0,
     )
+    ev2 = _parse_sse(r2.text)
+    assert any(e["event"] == "cart" and e["data"]["item_count"] == 2 for e in ev2)
+    assert db_session.scalar(select(func.count()).select_from(Order)) == 0
+
+    # Turn 2b: Re-preview the updated cart (qty=2)
     fake_llm.queue(
         [
             LLMStreamEvent(
@@ -304,19 +341,17 @@ def test_model_cannot_place_order_and_requires_explicit_yes_and_handles_edits(
     )
     fake_llm.queue(
         [
-            LLMStreamEvent(kind="text", text_delta="Updated to 2. Reply yes to confirm."),
+            LLMStreamEvent(kind="text", text_delta="Updated preview for 2. Reply yes to confirm."),
             LLMStreamEvent(kind="done", usage=UsageInfo(95, 10, 105)),
         ]
     )
-    r2 = httpx2.post(
+    r2b = httpx2.post(
         f"{base_url}/api/chat/stream",
         headers=headers,
-        json={"message": "make it two", "conversation_id": conv_id},
+        json={"message": "preview my order", "conversation_id": conv_id},
         timeout=30.0,
     )
-    ev2 = _parse_sse(r2.text)
-    assert any(e["event"] == "cart" and e["data"]["item_count"] == 2 for e in ev2)
-    assert db_session.scalar(select(func.count()).select_from(Order)) == 0
+    assert any(e["event"] == "preview" for e in _parse_sse(r2b.text))
 
     # Turn 3: Explicit "yes" -> APPLICATION CODE calls place_order via MCP!
     r3 = httpx2.post(
@@ -536,3 +571,64 @@ def test_conversation_isolation_and_quota_error(live_agent_server) -> None:
     assert any(
         e["event"] == "error" and e["data"]["code"] == "llm_quota_exhausted" for e in evq
     )
+
+
+def test_vague_request_and_multi_item_make_it_two_ask_without_mutating_cart(
+    live_agent_server,
+    db_session: Session,
+) -> None:
+    base_url, _, _ = live_agent_server
+    token = httpx2.post(
+        f"{base_url}/api/eval/token",
+        json={"diet": "veg", "allergens": [], "city": "Bengaluru", "budget": 1000},
+    ).json()["token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # 1. Vague request -> one short clarifying question, ZERO cart mutations!
+    rv = httpx2.post(
+        f"{base_url}/api/chat/stream",
+        headers=headers,
+        json={"message": "something nice"},
+        timeout=30.0,
+    )
+    ev_v = _parse_sse(rv.text)
+    txt_v = "".join(e["data"]["delta"] for e in ev_v if e["event"] == "text")
+    assert "?" in txt_v
+    assert not any(
+        e["event"] == "tool_call" and e["data"]["name"] == "add_to_cart" for e in ev_v
+    )
+    assert httpx2.get(f"{base_url}/api/cart", headers=headers).json()["item_count"] == 0
+
+    # 2. Add 2 distinct veg dishes from the same open Bengaluru restaurant
+    d1 = _find_dish(db_session, city="Bengaluru", veg_type="veg")
+    d2 = db_session.scalars(
+        select(Dish).where(
+            Dish.restaurant_id == d1.restaurant_id,
+            Dish.veg_type == "veg",
+            Dish.id != d1.id,
+        )
+    ).first()
+    assert d2 is not None
+    assert httpx2.post(
+        f"{base_url}/api/cart/items", headers=headers, json={"dish_id": d1.id, "quantity": 1}
+    ).status_code == 200
+    assert httpx2.post(
+        f"{base_url}/api/cart/items", headers=headers, json={"dish_id": d2.id, "quantity": 1}
+    ).status_code == 200
+
+    # "make it two" with 2 items -> MUST ask which item, zero cart mutation!
+    rm = httpx2.post(
+        f"{base_url}/api/chat/stream",
+        headers=headers,
+        json={"message": "make it two"},
+        timeout=30.0,
+    )
+    ev_m = _parse_sse(rm.text)
+    txt_m = "".join(e["data"]["delta"] for e in ev_m if e["event"] == "text")
+    assert "?" in txt_m
+    assert d1.name in txt_m and d2.name in txt_m
+    assert not any(
+        e["event"] == "tool_call" and e["data"]["name"] == "add_to_cart" for e in ev_m
+    )
+    cart_after = httpx2.get(f"{base_url}/api/cart", headers=headers).json()
+    assert cart_after["item_count"] == 2

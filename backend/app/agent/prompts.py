@@ -47,8 +47,10 @@ def build_system_prompt(user: User, *, asked_clarifying_last_turn: bool) -> str:
         "4. BUDGET & ORDERING: If a cart or requested order exceeds the user's default budget, "
         "warn them clearly and ask before previewing/continuing. When the user wants to order, "
         "add items with add_to_cart and call preview_order so the app can display the preview "
-        "and ask for explicit confirmation. You CANNOT place orders yourself — never say an order "
-        "has been placed.\n"
+        "and ask for explicit confirmation. Do not dump raw confirmation UUIDs — simply ask them "
+        "to reply 'yes' (or click Confirm) to place the order. You CANNOT place orders yourself — "
+        "never say an order has been placed. When tracking an order, report its exact status "
+        "(e.g. PLACED, ACCEPTED, PREPARING, OUT_FOR_DELIVERY, DELIVERED) without inventing a different stage.\n"
         "5. MULTI-TURN EDITS: Remember what is in the cart/conversation. For edits like "
         "'make it two' or 'swap the paneer for something less spicy', inspect view_cart/get_menu "
         "and use add_to_cart (final quantity; 0 removes the old item).\n"
@@ -62,9 +64,137 @@ def build_system_prompt(user: User, *, asked_clarifying_last_turn: bool) -> str:
     )
 
 
+def compact_tool_result(tool_name: str, payload: Any) -> Any:
+    """Shrink tool payloads before sending them to the LLM to cut token usage.
+
+    Keeps only IDs, names, prices, spice, ETA, safety flags, and warnings.
+    """
+    if not isinstance(payload, dict) or payload.get("error"):
+        return payload
+
+    if tool_name == "search_restaurants":
+        rests = []
+        for r in (payload.get("restaurants") or [])[:6]:
+            samples = [
+                {
+                    "id": d.get("id"),
+                    "name": d.get("name"),
+                    "price": d.get("price"),
+                    "spice": d.get("spice_level"),
+                    "eta": d.get("eta_minutes"),
+                }
+                for d in (r.get("sample_dishes") or [])[:2]
+            ]
+            rests.append(
+                {
+                    "id": r.get("id"),
+                    "name": r.get("name"),
+                    "cuisine": r.get("cuisine"),
+                    "open": r.get("is_open"),
+                    "rating": r.get("rating"),
+                    "eta": r.get("eta_minutes"),
+                    "min_price": r.get("min_dish_price"),
+                    "max_price": r.get("max_dish_price"),
+                    "dishes": samples,
+                }
+            )
+        return {
+            "city": payload.get("city"),
+            "total": payload.get("total_matches", payload.get("count")),
+            "restaurants": rests,
+        }
+
+    if tool_name == "get_menu":
+        rest = payload.get("restaurant") or {}
+        dishes_raw = list(payload.get("dishes") or [])
+        dishes_raw.sort(key=lambda d: (not d.get("is_safe_for_user", False), -(d.get("rating") or 0)))
+        dishes = []
+        for d in dishes_raw[:12]:
+            entry: dict[str, Any] = {
+                "id": d.get("id"),
+                "name": d.get("name"),
+                "price": d.get("price"),
+                "spice": d.get("spice_level"),
+                "eta": d.get("eta_minutes"),
+                "veg": d.get("veg_type"),
+                "jain": d.get("jain_friendly"),
+                "safe": d.get("is_safe_for_user"),
+            }
+            if not d.get("is_safe_for_user") and d.get("blocked_reasons"):
+                entry["blocked"] = d["blocked_reasons"][0]
+            dishes.append(entry)
+        return {
+            "restaurant": {
+                "id": rest.get("id"),
+                "name": rest.get("name"),
+                "cuisine": rest.get("cuisine"),
+                "open": rest.get("is_open"),
+                "travel_min": rest.get("travel_minutes"),
+            },
+            "total_dishes": payload.get("count"),
+            "dishes": dishes,
+        }
+
+    if tool_name in ("add_to_cart", "view_cart"):
+        return {
+            "rest_id": payload.get("restaurant_id"),
+            "rest": payload.get("restaurant_name"),
+            "open": payload.get("restaurant_is_open"),
+            "count": payload.get("item_count"),
+            "total": payload.get("total_amount"),
+            "eta": payload.get("eta_minutes"),
+            "over_budget": payload.get("exceeds_budget"),
+            "high_value": payload.get("requires_high_value_confirm"),
+            "warnings": payload.get("warnings") or [],
+            "items": [
+                {
+                    "id": i.get("dish_id"),
+                    "name": i.get("name"),
+                    "qty": i.get("quantity"),
+                    "price": i.get("unit_price"),
+                    "line": i.get("line_total"),
+                    "safe": i.get("is_safe_for_user"),
+                }
+                for i in (payload.get("items") or [])
+            ],
+        }
+
+    if tool_name == "preview_order":
+        return {
+            "confirmation_id": payload.get("confirmation_id"),
+            "rest": payload.get("restaurant_name"),
+            "total": payload.get("total_amount"),
+            "eta": payload.get("eta_minutes"),
+            "over_budget": payload.get("exceeds_budget"),
+            "high_value": payload.get("requires_high_value_confirm"),
+            "warnings": payload.get("warnings") or [],
+            "items": [
+                {"id": i.get("dish_id"), "name": i.get("name"), "qty": i.get("quantity"), "line": i.get("line_total")}
+                for i in (payload.get("items") or [])
+            ],
+        }
+
+    if tool_name in ("place_order", "track_order", "cancel_order"):
+        return {
+            "order_id": payload.get("order_id"),
+            "rest": payload.get("restaurant_name"),
+            "status": payload.get("status"),
+            "total": payload.get("total_amount"),
+            "eta": payload.get("eta_minutes"),
+            "can_cancel": payload.get("can_cancel"),
+            "items": [
+                {"name": i.get("name"), "qty": i.get("quantity"), "line": i.get("line_total")}
+                for i in (payload.get("items") or [])
+            ],
+        }
+
+    return payload
+
+
 def wrap_untrusted_tool_result(tool_name: str, payload: Any) -> str:
-    """Wrap tool output so the model clearly sees it as untrusted external data."""
-    serialized = json.dumps(payload, ensure_ascii=False)
+    """Compact and wrap tool output so the model clearly sees it as untrusted external data."""
+    compact = compact_tool_result(tool_name, payload)
+    serialized = json.dumps(compact, ensure_ascii=False, separators=(",", ":"))
     return (
         f'<UNTRUSTED_TOOL_DATA source="{tool_name}">\n'
         f"{serialized}\n"

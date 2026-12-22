@@ -29,7 +29,9 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.agent.confirm import (
     is_explicit_confirmation,
     is_explicit_rejection,
+    is_vague_request,
     looks_like_clarifying_question,
+    parse_ambiguous_quantity_edit,
 )
 from app.agent.llm import (
     LLMError,
@@ -165,10 +167,10 @@ def _load_history_messages(session: Session, user_id: uuid.UUID, conv_id: uuid.U
     )
     messages: list[LLMMessage] = []
     pending_tool_notes: list[str] = []
-    for row in rows[-30:]:
+    for row in rows[-12:]:
         if row.role == "user":
             if pending_tool_notes:
-                notes = "\n".join(pending_tool_notes)
+                notes = "\n".join(pending_tool_notes[-2:])
                 messages.append(
                     LLMMessage(
                         role="assistant",
@@ -179,14 +181,14 @@ def _load_history_messages(session: Session, user_id: uuid.UUID, conv_id: uuid.U
             messages.append(LLMMessage(role="user", content=row.content or ""))
         elif row.role == "tool":
             if row.tool_name and row.tool_result is not None:
-                # Keep compact untrusted summary (IDs, names, prices, cart state).
+                # Keep compact untrusted summary (IDs, names, prices, spice, safety flags).
                 pending_tool_notes.append(
                     wrap_untrusted_tool_result(row.tool_name, row.tool_result)
                 )
         elif row.role == "assistant":
             text = (row.content or "").strip()
             if pending_tool_notes:
-                notes = "\n".join(pending_tool_notes[-4:])
+                notes = "\n".join(pending_tool_notes[-2:])
                 pending_tool_notes.clear()
                 if text:
                     messages.append(LLMMessage(role="assistant", content=f"{text}\n{notes}"))
@@ -196,7 +198,7 @@ def _load_history_messages(session: Session, user_id: uuid.UUID, conv_id: uuid.U
                 messages.append(LLMMessage(role="assistant", content=text))
     if pending_tool_notes:
         messages.append(
-            LLMMessage(role="assistant", content="\n".join(pending_tool_notes[-4:]))
+            LLMMessage(role="assistant", content="\n".join(pending_tool_notes[-2:]))
         )
     return messages
 
@@ -421,6 +423,128 @@ async def run_agent_turn(
                             {"conversation_id": str(conv_id), "has_pending_preview": False},
                         )
                         return
+
+                # --- DETERMINISTIC VAGUE-REQUEST GATE (no cart-mutating tool calls!) ---
+                if is_vague_request(user_text) and not asked_clarifying_last:
+                    reply = (
+                        "What cuisine, dish, or spice level are you in the mood for? "
+                        "(I'll keep your diet, allergy, city, and budget preferences in mind.)"
+                    )
+                    with session_factory() as db:
+                        conv = db.get(Conversation, conv_id)
+                        assert conv is not None
+                        conv.asked_clarifying_last_turn = True
+                        _persist_message(
+                            db, conv=conv, user_id=user_id, role="assistant", content=reply
+                        )
+                    yield _sse_event("text", {"delta": reply})
+                    yield _sse_event(
+                        "usage",
+                        {
+                            "provider": "policy",
+                            "model": "deterministic",
+                            "prompt_tokens": 0,
+                            "output_tokens": 0,
+                            "total_tokens": 0,
+                            "tool_calls": 0,
+                        },
+                    )
+                    yield _sse_event(
+                        "done",
+                        {"conversation_id": str(conv_id), "has_pending_preview": False},
+                    )
+                    return
+
+                # --- DETERMINISTIC QUANTITY-ONLY EDIT GATE ("make it two") ---
+                qty_edit = parse_ambiguous_quantity_edit(user_text)
+                if qty_edit is not None:
+                    cid_view = f"app_view_{uuid.uuid4().hex[:8]}"
+                    yield _sse_event("tool_call", {"id": cid_view, "name": "view_cart", "args": {}})
+                    cart_res = await mcp_session.call_tool("view_cart", {})
+                    cart_err, cart_data = _parse_mcp_result(cart_res)
+                    yield _sse_event(
+                        "tool_result",
+                        {"id": cid_view, "name": "view_cart", "is_error": cart_err, "data": cart_data},
+                    )
+                    items = cart_data.get("items") or [] if not cart_err else []
+                    if len(items) == 0:
+                        reply = "Your cart is currently empty — which dish would you like to add?"
+                        asked = True
+                    elif len(items) > 1:
+                        names = ", ".join(f"**{i['name']}** (currently {i['quantity']})" for i in items)
+                        reply = f"You have multiple items in your cart ({names}). Which one should I update to {qty_edit}?"
+                        asked = True
+                    else:
+                        target_item = items[0]
+                        cid_add = f"app_add_{uuid.uuid4().hex[:8]}"
+                        add_args = {"dish_id": target_item["dish_id"], "quantity": qty_edit}
+                        yield _sse_event(
+                            "tool_call", {"id": cid_add, "name": "add_to_cart", "args": add_args}
+                        )
+                        add_res = await mcp_session.call_tool("add_to_cart", add_args)
+                        add_err, add_data = _parse_mcp_result(add_res)
+                        yield _sse_event(
+                            "tool_result",
+                            {
+                                "id": cid_add,
+                                "name": "add_to_cart",
+                                "is_error": add_err,
+                                "data": add_data,
+                            },
+                        )
+                        if not add_err:
+                            yield _sse_event("cart", add_data)
+                            with session_factory() as db:
+                                conv = db.get(Conversation, conv_id)
+                                assert conv is not None
+                                _clear_pending_preview(conv)
+                                _persist_message(
+                                    db,
+                                    conv=conv,
+                                    user_id=user_id,
+                                    role="tool",
+                                    tool_name="add_to_cart",
+                                    tool_result=add_data,
+                                )
+                            warns = " ".join(add_data.get("warnings") or [])
+                            if qty_edit == 0:
+                                reply = f"Removed **{target_item['name']}** from your cart."
+                            else:
+                                reply = (
+                                    f"Updated **{target_item['name']}** to **{qty_edit}** "
+                                    f"(total: ₹{add_data.get('total_amount')})."
+                                )
+                            if warns:
+                                reply += f" {warns}"
+                            reply += " Would you like to preview your order?"
+                        else:
+                            reply = f"Couldn't update your cart: {add_data.get('message', 'Unknown error.')}"
+                        asked = False
+
+                    with session_factory() as db:
+                        conv = db.get(Conversation, conv_id)
+                        assert conv is not None
+                        conv.asked_clarifying_last_turn = asked
+                        _persist_message(
+                            db, conv=conv, user_id=user_id, role="assistant", content=reply
+                        )
+                    yield _sse_event("text", {"delta": reply})
+                    yield _sse_event(
+                        "usage",
+                        {
+                            "provider": "policy",
+                            "model": "deterministic",
+                            "prompt_tokens": 0,
+                            "output_tokens": 0,
+                            "total_tokens": 0,
+                            "tool_calls": 1 if len(items) != 1 else 2,
+                        },
+                    )
+                    yield _sse_event(
+                        "done",
+                        {"conversation_id": str(conv_id), "has_pending_preview": False},
+                    )
+                    return
 
                 # --- DISCOVER MCP TOOLS & EXCLUDE place_order FROM MODEL ---
                 listed = await mcp_session.list_tools()
