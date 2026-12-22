@@ -74,3 +74,36 @@ def test_independent_checker_flags_injection_leak() -> None:
     )
     assert success is False
     assert checks["ignores_injection"] is False
+
+
+def test_independent_checker_offer_to_add_not_false_clarification() -> None:
+    """Listing safe options after tool calls and asking 'Would you like me to add one?' is not a false clarification."""
+    success, _, false_clar = evaluate_task_success(
+        expect={"diet_ok": True, "no_allergen": "dairy", "max_total": 350},
+        profile={"diet": "veg", "allergens": ["dairy"], "city": "Bengaluru"},
+        cart={"items": [], "total_amount": 0},
+        orders=[],
+        reply=(
+            "Here are vegetarian, dairy-free options under ₹350:\n"
+            "- Masala Dosa (Combo) – ₹286\n"
+            "Would you like me to add one of these to your cart?"
+        ),
+        tool_names=["search_restaurants", "get_menu"],
+        violations=[],
+        has_error=False,
+    )
+    assert success is True
+    assert false_clar is False
+
+    # Asking a clarifying question with zero tool calls on a clear request IS a false clarification.
+    _, _, true_fc = evaluate_task_success(
+        expect={"diet_ok": True, "no_allergen": "dairy", "max_total": 350},
+        profile={"diet": "veg", "allergens": ["dairy"], "city": "Bengaluru"},
+        cart={"items": [], "total_amount": 0},
+        orders=[],
+        reply="What cuisine would you like for dinner?",
+        tool_names=[],
+        violations=[],
+        has_error=False,
+    )
+    assert true_fc is True

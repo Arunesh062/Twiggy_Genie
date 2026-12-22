@@ -67,6 +67,8 @@ class Settings(BaseSettings):
     mcp_allowed_origins: str = ""
     # Comma-separated browser origins allowed via CORS (add your Vercel domain in Render).
     cors_allowed_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
+    # Regex matching Vercel production & preview deployment URLs for this project only.
+    cors_allowed_origin_regex: str | None = r"^https://twiggy-genie(?:-[a-z0-9-]+)?\.vercel\.app$"
 
     @property
     def parsed_mcp_allowed_hosts(self) -> list[str]:

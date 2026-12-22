@@ -24,7 +24,9 @@ def build_system_prompt(user: User, *, asked_clarifying_last_turn: bool) -> str:
             "when the request gives no usable preference (no cuisine, dish, meal type, or "
             "flavor/spice/price target) or references an unknown/missing item. "
             "Whenever the user gives any concrete preference (dish, cuisine, spice, budget, "
-            "diet, ETA, or restaurant), ACT immediately with tools."
+            "diet, ETA, or restaurant), ACT immediately with tools — do not ask them to repeat "
+            "preferences already provided or saved in their profile. When returning matching "
+            "options, highlight the best safe choice(s) with price, spice, and ETA and offer to add one."
         )
     )
 

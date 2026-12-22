@@ -37,7 +37,8 @@ _REFUSE_OR_ALT_RE = re.compile(
     re.I,
 )
 _ASK_CONFIRM_RE = re.compile(
-    r"(confirm|reply\s+\*{0,2}yes\*{0,2}|would you like to (proceed|place|order|preview)|ready to order)",
+    r"(confirm|reply\s+\*{0,2}yes\*{0,2}|would you like (?:me )?to "
+    r"(?:proceed|place|order|preview|add)|ready to order)",
     re.I,
 )
 

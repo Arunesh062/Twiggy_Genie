@@ -42,11 +42,18 @@ def create_app(
         lifespan=lifespan,
     )
 
-    cors_origins = get_settings().parsed_cors_allowed_origins
-    if cors_origins:
+    settings = get_settings()
+    cors_origins = settings.parsed_cors_allowed_origins
+    cors_origin_regex = (
+        settings.cors_allowed_origin_regex.strip()
+        if settings.cors_allowed_origin_regex and settings.cors_allowed_origin_regex.strip()
+        else None
+    )
+    if cors_origins or cors_origin_regex:
         app.add_middleware(
             CORSMiddleware,
             allow_origins=cors_origins,
+            allow_origin_regex=cors_origin_regex,
             allow_credentials=False,
             allow_methods=["*"],
             allow_headers=["*"],

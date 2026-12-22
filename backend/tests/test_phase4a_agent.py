@@ -611,6 +611,32 @@ def test_diagnostics_port_resolution_and_error_classification(monkeypatch) -> No
     assert "postgresql://" not in raw and "aiza" not in raw
 
 
+def test_cors_preview_url_regex() -> None:
+    import re
+    from fastapi.middleware.cors import CORSMiddleware
+    from app.config import get_settings
+
+    pattern = get_settings().cors_allowed_origin_regex
+    assert pattern is not None
+    regex = re.compile(pattern)
+
+    # Matches production and Vercel preview deployments for Twiggy Genie.
+    assert regex.match("https://twiggy-genie-omega-nine.vercel.app")
+    assert regex.match("https://twiggy-genie.vercel.app")
+    assert regex.match("https://twiggy-genie-git-main-abc123.vercel.app")
+
+    # Rejects unrelated Vercel apps and non-HTTPS/lookalike hosts.
+    assert not regex.match("https://evil.vercel.app")
+    assert not regex.match("https://twiggy-genie.vercel.app.evil.com")
+    assert not regex.match("http://twiggy-genie-omega-nine.vercel.app")
+
+    # Middleware receives allow_origin_regex.
+    app = create_app()
+    cors = [m for m in app.user_middleware if m.cls is CORSMiddleware]
+    assert len(cors) == 1
+    assert cors[0].kwargs.get("allow_origin_regex") == pattern
+
+
 def test_vague_request_and_multi_item_make_it_two_ask_without_mutating_cart(
     live_agent_server,
     db_session: Session,
