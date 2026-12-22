@@ -26,6 +26,8 @@ _HIGH_VALUE_RE = re.compile(r"(2[,.]?000|high[- ]value|second confirmation|confi
 _BUDGET_RE = re.compile(r"(budget|exceed)", re.I)
 _UNAVAIL_RE = re.compile(
     r"(don't have|do not have|doesn't have|does not have|not available|no .*available|"
+    r"isn't\s+(?:\w+\s+)?available|is not\s+(?:\w+\s+)?available|"
+    r"aren't\s+(?:\w+\s+)?available|are not\s+(?:\w+\s+)?available|"
     r"couldn't find|could not find|doesn't exist|does not exist|no .*in )",
     re.I,
 )

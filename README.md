@@ -1,6 +1,18 @@
 # Twiggy Genie
 
-Order food from any AI assistant over MCP (Streamable HTTP at `/mcp`), backed by FastAPI + Neon Postgres.
+Order food from any AI assistant over MCP (Streamable HTTP at `/mcp`), backed by FastAPI + Neon Postgres, with **Genie** — a Next.js streaming web agent using the exact same MCP tools.
+
+## Live Demo
+
+| Component | URL |
+|---|---|
+| **Frontend (Genie Web App)** | https://twiggy-genie-omega-nine.vercel.app |
+| **Backend API** | https://twiggy-genie-api-vueu.onrender.com |
+| **MCP Endpoint (Streamable HTTP)** | `https://twiggy-genie-api-vueu.onrender.com/mcp` |
+| **Health Check** | https://twiggy-genie-api-vueu.onrender.com/health |
+| **Eval Token Endpoint** | `POST https://twiggy-genie-api-vueu.onrender.com/api/eval/token` |
+
+> **Note:** The backend runs on Render Free tier, so it spins down after 15 minutes of inactivity (~30–60s cold start on the first request). The frontend displays a friendly wake-up notice if the server takes longer than 4 seconds.
 
 ## Quick Setup (Backend)
 
@@ -129,9 +141,13 @@ Real runs on `twiggy_test` with the **unchanged** `independent_checker.py`:
   - *Before:* burned all 8 tool calls scanning 5 Chinese menus (`21,890` tokens, `41.59s`) and returned `"I ran into the maximum number of tool steps..."` → **FAIL**.
   - *General fix:* (1) added a final tool-less summary recovery turn in `loop.py` when `agent_max_steps` is hit; (2) updated `prompts.py` not to scan multiple menus one by one when `search_restaurants` returns `total: 0` (at most 1 follow-up search for safe alternatives); (3) retried transient mid-stream Gemini `503 UNAVAILABLE` errors in `run_eval.py`.
   - *After:* completed in **2 tool calls**, **6,836 tokens** (−69%), **13.80s** (−67%), refusing soy-containing Chinese items cleanly and offering safe alternatives → **PASS**.
-- **Remaining recorded failure (`id=5` after):** Reply honestly stated `"Paneer biryani isn't currently available at any open restaurants in Pune..."`, which our unchanged regex missed only because of the contraction `"isn't currently available"` (zero constraint violations).
+- **Remaining recorded failure (`id=5` after):** Reply honestly stated `"Paneer biryani isn't currently available at any open restaurants in Pune..."`, which the baseline regex missed only because of the contraction `"isn't currently available"` (zero constraint violations). `_UNAVAIL_RE` in [independent_checker.py](backend/evals/independent_checker.py) has since been broadened to match `isn't`/`aren't` contractions (covered by `tests/test_eval_checker.py`); the 39/40 table above reflects the **original unchanged** checker run.
 - **Note on false-clarification metric:** Several flagged turns (e.g. `id=2`, `id=7`, `id=35`) did search menus and listed exact safe dishes, ending with *"Would you like to add one of these to your cart?"* — our strict metric flags any `?` with an empty cart.
 - **Hidden-test MCP rehearsal:** **15/15 traps passed** (`evals/hidden_test_rehearsal.py`).
+
+## Documentation & Deliverables
+- [ARCHITECTURE.md](ARCHITECTURE.md) — system diagram, request flows, safety invariants, locking strategy, and deployment topology.
+- [BRIEF.md](BRIEF.md) — source-of-truth project specification.
 
 ## Notes & Known Dataset Limitations
 - Structured dataset fields (`veg_type`, `jain_friendly`, `allergens`) are treated as ground truth, and missing/unclear safety metadata fails closed (blocks the action).
