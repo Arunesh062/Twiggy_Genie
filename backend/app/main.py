@@ -6,12 +6,14 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session, sessionmaker
 from starlette.routing import Route
 
 from app.api.auth import router as auth_router
 from app.api.chat import router as chat_router, set_chat_runtime_overrides
 from app.api.commerce import router as commerce_router
+from app.config import get_settings
 from app.db import get_session_factory
 from app.mcp_server import build_mcp_asgi_app, mcp, set_session_factory_getter
 
@@ -39,6 +41,16 @@ def create_app(
         version="0.1.0",
         lifespan=lifespan,
     )
+
+    cors_origins = get_settings().parsed_cors_allowed_origins
+    if cors_origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=cors_origins,
+            allow_credentials=False,
+            allow_methods=["*"],
+            allow_headers=["*"],
+        )
 
     @app.get("/health", tags=["health"])
     def health() -> dict[str, str]:

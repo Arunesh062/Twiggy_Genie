@@ -64,6 +64,8 @@ class Settings(BaseSettings):
         "127.0.0.1:*,localhost:*,[::1]:*,127.0.0.1,localhost,[::1],testserver"
     )
     mcp_allowed_origins: str = ""
+    # Comma-separated browser origins allowed via CORS (add your Vercel domain in Render).
+    cors_allowed_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
 
     @property
     def parsed_mcp_allowed_hosts(self) -> list[str]:
@@ -72,6 +74,10 @@ class Settings(BaseSettings):
     @property
     def parsed_mcp_allowed_origins(self) -> list[str]:
         return [o.strip() for o in self.mcp_allowed_origins.split(",") if o.strip()]
+
+    @property
+    def parsed_cors_allowed_origins(self) -> list[str]:
+        return [o.strip() for o in self.cors_allowed_origins.split(",") if o.strip()]
 
     @field_validator("database_url", mode="before")
     @classmethod
