@@ -147,14 +147,15 @@ def main() -> None:
     res3 = _stream_turn(base_url, tok_prawn, "I want prawn curry")
     cc = res3["headers"].get("cache-control", "")
     xab = res3["headers"].get("x-accel-buffering", "")
+    # Render/Cloudflare consumes/strips X-Accel-Buffering at the edge, so log it
+    # for visibility without failing when streaming + Cache-Control: no-transform work.
     all_ok &= _report(
         "stream_no_origin",
         res3["status"] == 200
         and res3["has_done"]
         and not res3["errors"]
         and len(res3["text"]) > 0
-        and "no-transform" in cc
-        and xab == "no",
+        and "no-transform" in cc,
         f"status={res3['status']} TTFB={res3['ttfb_s']}s total={res3['total_s']}s "
         f"events={res3['event_names']} cc={cc!r} xab={xab!r} errors={res3['errors']} "
         f"reply={res3['text'][:120]!r}",
