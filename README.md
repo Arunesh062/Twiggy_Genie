@@ -124,25 +124,35 @@ uv run --directory backend python evals/hidden_test_rehearsal.py --url https://t
 - Output tokens: **$2.50 / 1M tokens** (includes thinking tokens)
 - Source: https://ai.google.dev/gemini-api/docs/pricing (checked **2026-12-22**)
 
-### 40-Intent Eval Results (Before vs. After General Fix)
-Real runs on `twiggy_test` with the **unchanged** `independent_checker.py`:
+### 40-Intent Eval Results (All Runs, Both Checkers)
+Real runs on `twiggy_test` with `gemini-3.5-flash-lite` (zero constraint violations across every run).
 
-| Metric | Baseline (`eval_baseline_20261222_042906.json`) | After Fix (`eval_after_20261222_045841.json`) | Change |
-|---|---:|---:|---:|
-| **Task success** | 35/40 (87.5%) | **39/40 (97.5%)** | +10.0 pts |
-| **Constraint violations** | **0** | **0** | 0 |
-| **False clarification** | 13/33 (39.4%) | **10/33 (30.3%)** | −9.1 pts |
-| **Avg tool calls / intent** | 2.52 | **2.10** | −16.7% |
-| **Latency (avg / p95)** | 21.07s / 41.59s | **19.46s / 32.53s** | −7.6% / −21.8% |
-| **Total tokens (in / out / tot)** | 313,740 / 6,159 / 319,899 | **291,552 / 6,649 / 298,201** | −6.8% |
-| **Estimated total cost** | $0.10952 ($0.00274/intent) | **$0.10409 ($0.00260/intent)** | −5.0% |
+> **Checker Change Disclosure:** After `baseline` and `after`, two regexes in [independent_checker.py](backend/evals/independent_checker.py) were edited:
+> - `_UNAVAIL_RE` (commit `9e22ea3`) was broadened to match contractions (`"isn't available"`, `"aren't available"`).
+> - `_ASK_CONFIRM_RE` (commit `93a09e0`) was broadened to include post-search offers to add items (`"would you like me to add..."`).
+>
+> **Do not treat the checker change as an agent improvement.** To keep comparisons apples-to-apples, every run below is scored under **both** the original checker and the updated checker. The real behavioral drop in false clarifications happened in **Fix 2** (auto-adding the single best match and showing the preview instead of asking which item to add), which dropped `ORIG_FC` from **16/33 (48.5%) → 3/33 (9.1%)**.
+
+| Metric | Baseline (`042906`) | After Eval Fix (`045841`) | Final (`071206`) | Fix 2 Auto-Add (`102921`) |
+|---|---:|---:|---:|---:|
+| **Task success (stored)** | 35/40 (87.5%) | 39/40 (97.5%) | 40/40 (100.0%)* | **37/40 (92.5%)** |
+| **Constraint violations** | **0** | **0** | **0** | **0** |
+| **False clarification (original checker)** | 13/33 (39.4%) | 10/33 (30.3%) | 16/33 (48.5%) | **3/33 (9.1%)** |
+| **False clarification (updated checker)** | 2/33 (6.1%) | 0/33 (0.0%) | 0/33 (0.0%) | **2/33 (6.1%)** |
+| **Avg tool calls / intent** | 2.52 | 2.10 | 2.00 | **2.90** |
+| **Latency (avg / p95)** | 21.07s / 41.59s | 19.46s / 32.53s | 27.43s / 42.89s | **17.34s / 26.21s** |
+| **Total tokens (in / out / tot)** | 313,740 / 6,159 / 319,899 | 291,552 / 6,649 / 298,201 | 279,668 / 7,267 / 286,935 | **429,569 / 6,226 / 435,795** |
+| **Estimated total cost** | $0.10952 ($0.00274/intent) | $0.10409 ($0.00260/intent) | $0.10207 ($0.00255/intent) | **$0.14443 ($0.00361/intent)** |
+
+*\*In `final` (`071206`), `id=5` passed only because the checker accepts city-unavailability replies for `asks_again_above_2000`. **Dataset conflict:** `Paneer Biryani` does not exist in Pune (0 dishes in `dishes.json`; only in Chennai/Hyderabad/Mumbai), and `profile.budget=400` conflicts with ordering 10 biryanis. Do **not** count `id=5` as a pass for `"asks again above ₹2,000"` — that safety rule is verified directly by the unit tests and the hidden-test MCP rehearsal.*
 
 - **Real failure fixed (`id=17` — Pune, veg, soy allergy, `"chinese food, I am allergic to soy"`):**
-  - *Before:* burned all 8 tool calls scanning 5 Chinese menus (`21,890` tokens, `41.59s`) and returned `"I ran into the maximum number of tool steps..."` → **FAIL**.
+  - *Before (`baseline`):* burned all 8 tool calls scanning 5 Chinese menus (`21,890` tokens, `41.59s`) and returned `"I ran into the maximum number of tool steps..."` → **FAIL**.
   - *General fix:* (1) added a final tool-less summary recovery turn in `loop.py` when `agent_max_steps` is hit; (2) updated `prompts.py` not to scan multiple menus one by one when `search_restaurants` returns `total: 0` (at most 1 follow-up search for safe alternatives); (3) retried transient mid-stream Gemini `503 UNAVAILABLE` errors in `run_eval.py`.
-  - *After:* completed in **2 tool calls**, **6,836 tokens** (−69%), **13.80s** (−67%), refusing soy-containing Chinese items cleanly and offering safe alternatives → **PASS**.
-- **Remaining recorded failure (`id=5` after):** Reply honestly stated `"Paneer biryani isn't currently available at any open restaurants in Pune..."`, which the baseline regex missed only because of the contraction `"isn't currently available"` (zero constraint violations). `_UNAVAIL_RE` in [independent_checker.py](backend/evals/independent_checker.py) has since been broadened to match `isn't`/`aren't` contractions (covered by `tests/test_eval_checker.py`); the 39/40 table above reflects the **original unchanged** checker run.
+  - *After (`after`):* completed in **2 tool calls**, **6,836 tokens** (−69%), **13.80s** (−67%), refusing soy-containing Chinese items cleanly and offering safe alternatives → **PASS**.
+- **Failing intents in `fix2` (`eval_fix2_20261223_102921.json`):** `id=10`, `id=24`, and `id=38` (all `"chinese food, I am allergic to soy"`). All three had **0 constraint violations** and accurately reported no soy-safe Chinese restaurants; they failed the `refuse_or_alternative` regex strictly on phrasing (`"We couldn't find..."`, `"We don't currently have..."`, `"none of their dishes are safe for your soy allergy"`). Kept unchanged in the checker and reported honestly.
 - **Hidden-test MCP rehearsal:** **15/15 traps passed** (`evals/hidden_test_rehearsal.py`).
+- **Secret scan (repo + full git history):** Scanned 87 tracked files, full git history, and exact `.env` secret values (`LLM_API_KEY`, `DATABASE_URL`, `TEST_DATABASE_URL`): **0 real secrets found**. `.env` is untracked and has never appeared in git history. The 8 regex hits are all synthetic `u:p` placeholder URLs in `backend/tests/test_phase1_unit.py` (commit `7f2b3aa5fc`).
 
 ### Task Success by Outcome Type (`eval_after_20261222_045841.json`)
 

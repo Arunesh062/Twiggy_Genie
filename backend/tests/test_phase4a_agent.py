@@ -232,7 +232,7 @@ def test_confirmation_detector_unit() -> None:
     }
     compacted = compact_tool_result("get_menu", big_menu)
     assert len(compacted["dishes"]) == 12
-    assert set(compacted["dishes"][0].keys()) == {"id", "name", "price", "spice", "eta", "veg", "jain", "safe"}
+    assert set(compacted["dishes"][0].keys()) == {"id", "name", "price", "spice", "rating", "eta", "veg", "jain", "safe"}
     assert len(json.dumps(compacted)) < len(json.dumps(big_menu)) * 0.65
 
 

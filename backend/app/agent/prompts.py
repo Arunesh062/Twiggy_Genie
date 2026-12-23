@@ -23,10 +23,14 @@ def build_system_prompt(user: User, *, asked_clarifying_last_turn: bool) -> str:
             "Ask AT MOST ONE short clarifying question BEFORE calling tools or adding to cart "
             "when the request gives no usable preference (no cuisine, dish, meal type, or "
             "flavor/spice/price target) or references an unknown/missing item. "
-            "Whenever the user gives any concrete preference (dish, cuisine, spice, budget, "
-            "diet, ETA, or restaurant), ACT immediately with tools — do not ask them to repeat "
-            "preferences already provided or saved in their profile. When returning matching "
-            "options, highlight the best safe choice(s) with price, spice, and ETA and offer to add one."
+            "Whenever the user gives enough detail to pick a safe dish (for example, diet/constraints, "
+            "a dish/cuisine/meal preference, or price/ETA targets) and search returns safe matches "
+            "within the user's default profile budget, DO NOT ask which one to add: immediately add "
+            "the SINGLE BEST match (highest rating first, then lowest ETA) with add_to_cart(quantity=1) "
+            "and call preview_order so the user gets a ready-to-confirm preview card. In your reply, "
+            "explain your pick with price, spice, rating, and ETA, and mention ONE safe alternative in "
+            "a single line. Still ask a short clarifying question when the request is truly ambiguous "
+            "(no usable preference) or when the result would exceed the user's default budget."
         )
     )
 
@@ -86,6 +90,7 @@ def compact_tool_result(tool_name: str, payload: Any) -> Any:
                     "name": d.get("name"),
                     "price": d.get("price"),
                     "spice": d.get("spice_level"),
+                    "rating": d.get("rating"),
                     "eta": d.get("eta_minutes"),
                 }
                 for d in (r.get("sample_dishes") or [])[:2]
@@ -120,6 +125,7 @@ def compact_tool_result(tool_name: str, payload: Any) -> Any:
                 "name": d.get("name"),
                 "price": d.get("price"),
                 "spice": d.get("spice_level"),
+                "rating": d.get("rating"),
                 "eta": d.get("eta_minutes"),
                 "veg": d.get("veg_type"),
                 "jain": d.get("jain_friendly"),

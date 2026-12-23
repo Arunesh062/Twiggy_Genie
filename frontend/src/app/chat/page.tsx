@@ -11,6 +11,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import { CartPanel } from "@/components/CartPanel";
+import { ChatMarkdown } from "@/components/ChatMarkdown";
 import { Navbar } from "@/components/Navbar";
 import { OrderStatusStepper } from "@/components/OrderStatusStepper";
 import { PreviewCard } from "@/components/PreviewCard";
@@ -435,7 +436,13 @@ export default function ChatPage() {
                       {msg.role === "assistant" && <ToolTrace tools={msg.tools} />}
 
                       {msg.content ? (
-                        <div className="whitespace-pre-wrap leading-relaxed">{msg.content}</div>
+                        msg.role === "assistant" ? (
+                          <ChatMarkdown content={msg.content} />
+                        ) : (
+                          <div className="whitespace-pre-wrap break-words leading-relaxed">
+                            {msg.content}
+                          </div>
+                        )
                       ) : (
                         msg.role === "assistant" &&
                         streaming && (
