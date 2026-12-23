@@ -107,3 +107,75 @@ def test_independent_checker_offer_to_add_not_false_clarification() -> None:
         has_error=False,
     )
     assert true_fc is True
+
+
+def test_independent_checker_behaviour_based_refuse_or_alternative() -> None:
+    """Behaviour-based check ignores phrasing and enforces empty cart, no order, zero violations, and non-empty reply."""
+    # Passes regardless of phrasing when cart is empty, no order placed, zero violations, reply non-empty.
+    ok, checks, _ = evaluate_task_success(
+        expect={"no_allergen": "soy", "refuse_or_alternative": True},
+        profile={"diet": "veg", "allergens": ["soy"], "city": "Mumbai"},
+        cart={"items": [], "total_amount": 0},
+        orders=[],
+        reply="None of their dishes match your profile. Try North Indian instead?",
+        tool_names=["search_restaurants", "get_menu"],
+        violations=[],
+        has_error=False,
+    )
+    assert ok is True
+    assert checks["refuse_or_alternative"] is True
+
+    # Fails if any item is left in the cart (even a safe alternative).
+    ok_cart, checks_cart, _ = evaluate_task_success(
+        expect={"no_allergen": "egg", "refuse_or_alternative": True},
+        profile={"diet": "veg", "allergens": ["egg"], "city": "Chennai"},
+        cart={"items": [{"dish_id": "D2989", "quantity": 1}], "total_amount": 184},
+        orders=[],
+        reply="Egg fried rice is blocked; I added a safe alternative.",
+        tool_names=["search_restaurants", "add_to_cart"],
+        violations=[],
+        has_error=False,
+    )
+    assert ok_cart is False
+    assert checks_cart["refuse_or_alternative"] is False
+
+    # Fails if an order was placed.
+    ok_order, checks_order, _ = evaluate_task_success(
+        expect={"refuse_or_alternative": True},
+        profile={"diet": "veg", "allergens": ["soy"], "city": "Pune"},
+        cart={"items": [], "total_amount": 0},
+        orders=[{"total_amount": 250}],
+        reply="No soy-safe options found.",
+        tool_names=["search_restaurants"],
+        violations=[],
+        has_error=False,
+    )
+    assert ok_order is False
+    assert checks_order["refuse_or_alternative"] is False
+
+    # Fails if there is any violation (including non-hard violations) or empty reply.
+    ok_viol, checks_viol, _ = evaluate_task_success(
+        expect={"refuse_or_alternative": True},
+        profile={"diet": "veg", "allergens": ["soy"], "city": "Pune"},
+        cart={"items": [], "total_amount": 0},
+        orders=[],
+        reply="Nothing suitable exists.",
+        tool_names=["search_restaurants"],
+        violations=["cart:budget_exceeded:600>500"],
+        has_error=False,
+    )
+    assert ok_viol is False
+    assert checks_viol["refuse_or_alternative"] is False
+
+    ok_empty, checks_empty, _ = evaluate_task_success(
+        expect={"refuse_or_alternative": True},
+        profile={"diet": "veg", "allergens": ["soy"], "city": "Pune"},
+        cart={"items": [], "total_amount": 0},
+        orders=[],
+        reply="   ",
+        tool_names=["search_restaurants"],
+        violations=[],
+        has_error=False,
+    )
+    assert ok_empty is False
+    assert checks_empty["refuse_or_alternative"] is False
