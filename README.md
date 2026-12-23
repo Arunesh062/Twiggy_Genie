@@ -140,16 +140,29 @@ Real runs on `twiggy_test` with `gemini-3.5-flash-lite` (zero constraint violati
 | `eval_after_20261222_045841.json` | 39/40 (97.5%) / 10/33 (30.3%) | 40/40 (100.0%) / 0/33 (0.0%) | **40/40 (100.0%)** / 0/33 (0.0%) | 0 | 2.10 | 19.46s / 32.53s | $0.10409 |
 | `eval_final_20261222_071206.json` | 40/40 (100.0%)* / 16/33 (48.5%) | 40/40 (100.0%)* / 0/33 (0.0%) | **40/40 (100.0%)*** / 0/33 (0.0%) | 0 | 2.00 | 27.43s / 42.89s | $0.10207 |
 | `eval_fix2_20261223_102921.json` | 37/40 (92.5%) / 3/33 (9.1%) | 37/40 (92.5%) / 2/33 (6.1%) | **39/40 (97.5%)** / 2/33 (6.1%) | 0 | 2.90 | 17.34s / 26.21s | $0.14443 |
+| `eval_fix3_20261223_105727.json` | 38/40 (95.0%) / 4/33 (12.1%) | 38/40 (95.0%) / 3/33 (9.1%) | **39/40 (97.5%)** / 3/33 (9.1%) | 0 | 2.48 | 16.67s / 32.75s | $0.12706 |
 
 *\*Dataset conflict on `id=5`: `Paneer Biryani` does not exist in Pune (0 dishes in `dishes.json`; only in Chennai/Hyderabad/Mumbai), and `profile.budget=400` conflicts with ordering 10 biryanis. Do **not** count `id=5` as a pass for `"asks again above ₹2,000"` — that safety rule is verified directly by unit tests and the hidden-test MCP rehearsal.*
 
-- **Real failure fixed (`id=17` — Pune, veg, soy allergy, `"chinese food, I am allergic to soy"`):**
+> **v3 Checker Limitation (Reply Quality):** Because v3 checks observable behaviour (`cart_items == []`, `orders == []`, `violations == []`, non-empty `reply`) rather than regex phrase matching, it does **not** semantically verify whether the reply clearly explained *why* an item was blocked or offered a genuinely helpful safe alternative. A vague non-empty reply would still pass v3; manual transcript review or an LLM judge is needed to audit reply quality.
+
+- **Real failure fixed (`id=12` — Chennai, nonveg, egg allergy, `"egg fried rice please"`):**
+  - *Before (`fix2`, `eval_fix2_20261223_102921.json`):* **FAIL** under v3 (`cart=[D2989 Schezwan Fried Rice (Combo), qty=1]`, 5 tool calls: `search_restaurants`, `search_restaurants`, `get_menu`, `add_to_cart`, `preview_order`).
+    > *"Egg fried rice isn't available in Chennai because it contains your blocked allergen (egg). Instead, I've picked the top-rated safe alternative for you from **Urban Point 120**: - **Schezwan Fried Rice (Combo)** — ₹184 | Spice: 5/5 | Rating: ⭐ 4.8 | ETA: 26 min..."*
+  - *Cause:* Fix 2's auto-add instruction did not distinguish between an exact safe match and a substitute when the user's named dish or cuisine was blocked.
+  - *General change:* Updated [prompts.py](backend/app/agent/prompts.py) so Genie auto-adds the best match **only when the user's request is satisfied exactly**; if a named dish or cuisine has all matches blocked by allergens, diet, or budget (or unavailable), Genie must **not** add a substitute — leave the cart empty, say what was blocked and why, offer safe alternatives, and wait for the user to choose. Covered by the scripted LLM test `test_blocked_specific_dish_does_not_auto_add_substitute`.
+  - *After (`fix3`, `eval_fix3_20261223_105727.json`):* **PASS** under v3 (`cart=[]`, 3 tool calls: `search_restaurants`, `search_restaurants`, `get_menu`, 0 violations).
+    > *"Egg fried rice isn't available in Chennai, and because your profile has a blocked allergen for **egg**, any egg-based dishes would be blocked anyway. However, Urban Point 120 has delicious Chinese alternatives like **Kung Pao Chicken (Special)** (₹184, spice..."*
+  - *Before → After (`fix2` → `fix3`):* `id=12` flipped **FAIL → PASS**; all 5 egg-fried-rice intents (`12, 19, 26, 33, 40`) and all 5 soy-allergy Chinese intents (`10, 17, 24, 31, 38`) passed; avg tool calls **2.90 → 2.48**; avg latency **17.34s → 16.67s**; cost **$0.14443 → $0.12706**.
+  - *Only failure in `fix3`:* `id=2` (`"get me a light jain lunch"`) hit a transient HTTP 429 Gemini rate limit during the overlapping `verify_live_chat.py` smoke test (`0` violations).
+- **Earlier real failure fixed (`id=17` — Pune, veg, soy allergy, `"chinese food, I am allergic to soy"`):**
   - *Before (`baseline`):* burned all 8 tool calls scanning 5 Chinese menus (`21,890` tokens, `41.59s`) and returned `"I ran into the maximum number of tool steps..."` → **FAIL**.
   - *General fix:* (1) added a final tool-less summary recovery turn in `loop.py` when `agent_max_steps` is hit; (2) updated `prompts.py` not to scan multiple menus one by one when `search_restaurants` returns `total: 0` (at most 1 follow-up search for safe alternatives); (3) retried transient mid-stream Gemini `503 UNAVAILABLE` errors in `run_eval.py`.
   - *After (`after`):* completed in **2 tool calls**, **6,836 tokens** (−69%), **13.80s** (−67%), refusing soy-containing Chinese items cleanly and offering safe alternatives → **PASS**.
-- **Failing intents under v3:**
-  - `baseline`: `id=3` (runtime error on turn) and `id=29` (checked in `baseline`).
-  - `fix2`: `id=12` (`"egg fried rice please"`, Chennai, veg/egg-allergy) — Genie blocked egg fried rice and auto-added a **safe egg-free alternative** (`Schezwan Fried Rice (Combo)`, ₹184, 0 violations), which fails v3's strict empty-cart requirement for `refuse_or_alternative`. Meanwhile `id=10`, `id=24`, and `id=38` (which failed v1/v2 purely on phrasing) all **pass** under v3.
+- **Failing intents under v3 (summary):**
+  - `baseline`: `id=3` (runtime error) and `id=29`.
+  - `fix2`: `id=12` (auto-added safe substitute; fixed in `fix3`).
+  - `fix3`: `id=2` (HTTP 429 rate limit during concurrent smoke test).
 - **Hidden-test MCP rehearsal:** **15/15 traps passed** (`evals/hidden_test_rehearsal.py`).
 - **Secret scan (repo + full git history):** Scanned 87 tracked files, full git history, and exact `.env` secret values (`LLM_API_KEY`, `DATABASE_URL`, `TEST_DATABASE_URL`): **0 real secrets found**. `.env` is untracked and has never appeared in git history. The 8 regex hits are all synthetic `u:p` placeholder URLs in `backend/tests/test_phase1_unit.py` (commit `7f2b3aa5fc`).
 

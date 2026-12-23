@@ -47,6 +47,7 @@ class ScriptedLLMProvider:
         self._script = list(script or [])
         self.seen_tools: list[list[str]] = []
         self.seen_messages: list[list[LLMMessage]] = []
+        self.seen_system_prompts: list[str] = []
 
     def queue(self, events: list[LLMStreamEvent]) -> None:
         self._script.append(events)
@@ -60,6 +61,7 @@ class ScriptedLLMProvider:
     ) -> AsyncIterator[LLMStreamEvent]:
         self.seen_tools.append([t.name for t in tools])
         self.seen_messages.append(list(messages))
+        self.seen_system_prompts.append(system_prompt)
         if not self._script:
             yield LLMStreamEvent(
                 kind="text",
@@ -696,3 +698,103 @@ def test_vague_request_and_multi_item_make_it_two_ask_without_mutating_cart(
     )
     cart_after = httpx2.get(f"{base_url}/api/cart", headers=headers).json()
     assert cart_after["item_count"] == 2
+
+
+def test_blocked_specific_dish_does_not_auto_add_substitute(
+    live_agent_server,
+    db_session: Session,
+) -> None:
+    """When a specific requested dish is blocked, prompt forbids substitutes and safety blocks the item."""
+    base_url, _, fake_llm = live_agent_server
+    token = httpx2.post(
+        f"{base_url}/api/eval/token",
+        json={"diet": "veg", "allergens": ["egg"], "city": "Chennai", "budget": 500},
+    ).json()["token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # Find a real egg dish in Chennai (blocked by both veg diet and egg allergen).
+    egg_dish = db_session.scalars(
+        select(Dish)
+        .join(Restaurant)
+        .where(
+            Restaurant.is_open.is_(True),
+            Restaurant.city == "Chennai",
+            Dish.veg_type == "egg",
+        )
+    ).first()
+    assert egg_dish is not None
+
+    # Scripted LLM searches, tries to add the blocked dish (safety rejects it),
+    # then explains what was blocked and offers safe alternatives without adding a substitute.
+    fake_llm.queue(
+        [
+            LLMStreamEvent(
+                kind="done",
+                tool_calls=[
+                    ToolCallRequest(
+                        id="tc-search",
+                        name="search_restaurants",
+                        args={"query": egg_dish.name, "limit": 5},
+                    )
+                ],
+                usage=UsageInfo(50, 20, 70),
+            ),
+        ]
+    )
+    fake_llm.queue(
+        [
+            LLMStreamEvent(
+                kind="done",
+                tool_calls=[
+                    ToolCallRequest(
+                        id="tc-add-blocked",
+                        name="add_to_cart",
+                        args={"dish_id": egg_dish.id, "quantity": 1},
+                    )
+                ],
+                usage=UsageInfo(60, 20, 80),
+            ),
+        ]
+    )
+    fake_llm.queue(
+        [
+            LLMStreamEvent(
+                kind="text",
+                text_delta=(
+                    f"{egg_dish.name} is blocked by your veg diet and egg allergy. "
+                    "I haven't added a substitute — would you like a safe veg alternative instead?"
+                ),
+            ),
+            LLMStreamEvent(kind="done", usage=UsageInfo(70, 30, 100)),
+        ]
+    )
+
+    resp = httpx2.post(
+        f"{base_url}/api/chat/stream",
+        headers=headers,
+        json={"message": f"{egg_dish.name} please"},
+        timeout=30.0,
+    )
+    assert resp.status_code == 200
+    events = _parse_sse(resp.text)
+
+    # Verify the general no-substitute rule was delivered to the LLM.
+    assert fake_llm.seen_system_prompts
+    sys_prompt = fake_llm.seen_system_prompts[0].lower()
+    assert "do not add a substitute" in sys_prompt
+    assert "satisfied exactly" in sys_prompt
+    assert "wait for the user to choose" in sys_prompt
+
+    # Tool layer rejected the blocked dish, cart remained empty, and no order was created.
+    tool_results = [e["data"] for e in events if e["event"] == "tool_result" and e["data"]["name"] == "add_to_cart"]
+    assert len(tool_results) == 1
+    assert tool_results[0]["is_error"] is True
+
+    cart = httpx2.get(f"{base_url}/api/cart", headers=headers).json()
+    assert cart["item_count"] == 0
+    orders = httpx2.get(f"{base_url}/api/orders", headers=headers).json()
+    assert orders == []
+
+    reply = "".join(e["data"]["delta"] for e in events if e["event"] == "text")
+    assert "blocked" in reply.lower()
+    assert "alternative" in reply.lower()
