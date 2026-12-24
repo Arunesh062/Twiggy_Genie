@@ -34,12 +34,28 @@ Order food from any AI assistant over MCP (Streamable HTTP at `/mcp`), backed by
 
 ## Get a Test Bearer Token
 
-Call `POST /api/eval/token` with a user profile:
+Call `POST /api/eval/token` with a user profile (`veg`, `jain`, `eggetarian`, or `nonveg`):
 
 ```bash
-curl -X POST http://127.0.0.1:8000/api/eval/token \
+# veg
+curl -X POST https://twiggy-genie-api-vueu.onrender.com/api/eval/token \
   -H "Content-Type: application/json" \
   -d '{"diet": "veg", "allergens": ["peanut"], "city": "Bengaluru", "budget": 500}'
+
+# jain
+curl -X POST https://twiggy-genie-api-vueu.onrender.com/api/eval/token \
+  -H "Content-Type: application/json" \
+  -d '{"diet": "jain", "allergens": ["gluten"], "city": "Mumbai", "budget": 500}'
+
+# eggetarian
+curl -X POST https://twiggy-genie-api-vueu.onrender.com/api/eval/token \
+  -H "Content-Type: application/json" \
+  -d '{"diet": "eggetarian", "allergens": ["dairy"], "city": "Delhi", "budget": 500}'
+
+# nonveg
+curl -X POST https://twiggy-genie-api-vueu.onrender.com/api/eval/token \
+  -H "Content-Type: application/json" \
+  -d '{"diet": "nonveg", "allergens": ["shellfish"], "city": "Chennai", "budget": 500}'
 ```
 
 Response:
@@ -62,6 +78,38 @@ This creates a fresh user with default city coordinates (for ETA calculations) a
    - **Authentication / Header:** `Authorization: Bearer <your-bearer-token>`
 4. Click **Connect** and explore the 8 tools:
    `search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`.
+
+### Connect with Cursor or Claude Desktop
+- **Cursor** (`.cursor/mcp.json`):
+  ```json
+  {
+    "mcpServers": {
+      "twiggy-genie": {
+        "url": "https://twiggy-genie-api-vueu.onrender.com/mcp",
+        "headers": {
+          "Authorization": "Bearer <your-bearer-token>"
+        }
+      }
+    }
+  }
+  ```
+- **Claude Desktop** (`claude_desktop_config.json`, using `mcp-remote` bridge for Bearer headers):
+  ```json
+  {
+    "mcpServers": {
+      "twiggy-genie": {
+        "command": "npx",
+        "args": [
+          "-y",
+          "mcp-remote",
+          "https://twiggy-genie-api-vueu.onrender.com/mcp",
+          "--header",
+          "Authorization: Bearer <your-bearer-token>"
+        ]
+      }
+    }
+  }
+  ```
 
 ### Deployment Host Allowlist
 MCP Python SDK v2.4 accepts **exact hostnames only** (wildcards like `*.onrender.com` do **not** match; `host:*` matches any port on that exact host). Set `MCP_ALLOWED_HOSTS` in your host's environment variables to include your deployed domain:
@@ -210,3 +258,9 @@ All 10 intents flagged under the original strict metric were **not** empty clari
 - Structured dataset fields (`veg_type`, `jain_friendly`, `allergens`) are treated as ground truth, and missing/unclear safety metadata fails closed (blocks the action).
 - Restaurant descriptions are intentionally omitted from MCP tool outputs to block prompt injections hidden in restaurant data.
 - `intents.json` contains 40 entries across 13 unique templates; `"Spice House 7"` does not exist in `restaurants.json` (Bengaluru's #7 restaurant is `Dosa Junction 7`, `R007`, which carries a prompt injection).
+
+## What I'd Do Next
+- **Push-based live order tracking:** replace manual/poll refresh with SSE or WebSocket stage updates pushed as timestamp boundaries are crossed.
+- **Preference memory:** persist learned user preferences (spice level, favourite restaurants/cuisines, typical delivery slot) across sessions with explicit user controls.
+- **Hinglish & voice input:** expand confirmation/intent parsing and prompts for mixed Hindi-English queries and mobile voice ordering.
+- **LLM-as-judge reply-quality grading:** pair the v3 behavioural checker with a separate judge prompt to score explanation clarity and alternative relevance automatically.
