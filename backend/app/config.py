@@ -48,9 +48,18 @@ class Settings(BaseSettings):
     llm_model: str = "gemini-3.5-flash-lite"
     llm_api_key: str | None = None
     llm_base_url: str | None = None
+    # Separate API key used ONLY by evals/run_eval.py so evals never consume production quota.
+    eval_llm_api_key: str | None = None
+    # Optional OpenAI-compatible fallback provider switched to on quota exhaustion / 503.
+    fallback_llm_provider: str | None = None
+    fallback_llm_model: str | None = None
+    fallback_llm_api_key: str | None = None
+    fallback_llm_base_url: str | None = None
     llm_max_retries: int = 3
     llm_retry_base_seconds: float = 1.0
     agent_max_steps: int = 8
+    # Per-user daily chat message cap (0 disables cap).
+    daily_user_message_cap: int = 50
     # Leave empty to auto-resolve http://127.0.0.1:<listening-port>/mcp (works on Render/Railway/local).
     mcp_internal_url: str | None = None
     port: int = 8000

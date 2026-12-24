@@ -16,7 +16,9 @@ Order food from any AI assistant over MCP (Streamable HTTP at `/mcp`), backed by
 
 ## Quick Setup (Backend)
 
-1. Copy `.env.example` to `.env` and fill in your Postgres URLs (`DATABASE_URL` and a **separate** `TEST_DATABASE_URL`) and `LLM_API_KEY`.
+1. Copy `.env.example` to `.env` and fill in your Postgres URLs (`DATABASE_URL` and a **separate** `TEST_DATABASE_URL`), `LLM_API_KEY`, and a separate `EVAL_LLM_API_KEY` (used **only** by `backend/evals/run_eval.py` so evals never consume the production key). Optionally set `FALLBACK_LLM_*` for automatic failover on quota exhaustion or `503`.
+   - **Recommended fallback provider:** Groq OpenAI-compatible endpoint (`https://api.groq.com/openai/v1`, model `openai/gpt-oss-120b`; `llama-3.3-70b-versatile` was retired Aug 16, 2026). Free tier limits (checked **2026-12-24**): ~**10 RPM**, **100 RPD**, **8,000 TPM**, **200,000 TPD** (shared at the org level; check your Groq Console Limits page for live values).
+   - **Per-user daily message cap:** `DAILY_USER_MESSAGE_CAP` (default `50`, `0` disables) prevents a single user from exhausting the shared API key and returns a friendly reset message in chat.
 2. Install dependencies, migrate, and seed:
    ```bash
    uv sync --directory backend
@@ -154,7 +156,7 @@ Real runs on `twiggy_test` with `gemini-3.5-flash-lite` (zero constraint violati
   - *After (`fix3`, `eval_fix3_20261223_105727.json`):* **PASS** under v3 (`cart=[]`, 3 tool calls: `search_restaurants`, `search_restaurants`, `get_menu`, 0 violations).
     > *"Egg fried rice isn't available in Chennai, and because your profile has a blocked allergen for **egg**, any egg-based dishes would be blocked anyway. However, Urban Point 120 has delicious Chinese alternatives like **Kung Pao Chicken (Special)** (₹184, spice..."*
   - *Before → After (`fix2` → `fix3`):* `id=12` flipped **FAIL → PASS**; all 5 egg-fried-rice intents (`12, 19, 26, 33, 40`) and all 5 soy-allergy Chinese intents (`10, 17, 24, 31, 38`) passed; avg tool calls **2.90 → 2.48**; avg latency **17.34s → 16.67s**; cost **$0.14443 → $0.12706**.
-  - *Only failure in `fix3`:* `id=2` (`"get me a light jain lunch"`) hit a transient HTTP 429 Gemini rate limit during the overlapping `verify_live_chat.py` smoke test (`0` violations).
+- *Only failure in `fix3` (`id=2` — `"get me a light jain lunch"`):* **infrastructure failure (HTTP 429 rate limit)** caused by running `verify_live_chat.py` concurrently on the same Gemini API key — **not** an agent failure (`0` violations). This is why `EVAL_LLM_API_KEY`, `FallbackLLMProvider`, and `DAILY_USER_MESSAGE_CAP` were added afterward.
 - **Earlier real failure fixed (`id=17` — Pune, veg, soy allergy, `"chinese food, I am allergic to soy"`):**
   - *Before (`baseline`):* burned all 8 tool calls scanning 5 Chinese menus (`21,890` tokens, `41.59s`) and returned `"I ran into the maximum number of tool steps..."` → **FAIL**.
   - *General fix:* (1) added a final tool-less summary recovery turn in `loop.py` when `agent_max_steps` is hit; (2) updated `prompts.py` not to scan multiple menus one by one when `search_restaurants` returns `total: 0` (at most 1 follow-up search for safe alternatives); (3) retried transient mid-stream Gemini `503 UNAVAILABLE` errors in `run_eval.py`.

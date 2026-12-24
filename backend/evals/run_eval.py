@@ -29,6 +29,7 @@ BACKEND_ROOT = Path(__file__).resolve().parents[1]
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
+from app.agent.llm import build_default_llm_provider
 from app.api.chat import set_chat_runtime_overrides
 from app.config import get_settings, normalize_postgres_url
 from app.db import get_db, make_engine
@@ -241,6 +242,11 @@ def main() -> None:
     parser.add_argument("--limit", type=int, default=40, help="Number of intents to run (default: 40).")
     parser.add_argument("--tag", type=str, default="run", help="Tag included in result filename.")
     parser.add_argument("--delay", type=float, default=0.5, help="Pause between intents (rate-limit friendly).")
+    parser.add_argument(
+        "--allow-prod-key",
+        action="store_true",
+        help="Allow falling back to LLM_API_KEY if EVAL_LLM_API_KEY is unset.",
+    )
     args = parser.parse_args()
 
     settings = get_settings()
@@ -248,6 +254,18 @@ def main() -> None:
         raise RuntimeError("TEST_DATABASE_URL must be configured — refusing to run evals against main DB.")
     if _db_identity(settings.database_url) == _db_identity(settings.test_database_url):
         raise RuntimeError("TEST_DATABASE_URL must differ from DATABASE_URL.")
+
+    eval_key = (settings.eval_llm_api_key or "").strip()
+    if not eval_key:
+        if args.allow_prod_key and settings.llm_api_key:
+            print("WARNING: EVAL_LLM_API_KEY is unset; using LLM_API_KEY due to --allow-prod-key.")
+            eval_key = settings.llm_api_key.strip()
+        else:
+            raise RuntimeError(
+                "EVAL_LLM_API_KEY must be set in .env for run_eval.py so evals never consume "
+                "the production LLM_API_KEY (pass --allow-prod-key to override intentionally)."
+            )
+    eval_provider = build_default_llm_provider(api_key_override=eval_key)
 
     restaurants, dishes = load_raw_catalog(DATA_DIR)
     all_intents = json.loads((DATA_DIR / "intents.json").read_text(encoding="utf-8"))
@@ -266,7 +284,7 @@ def main() -> None:
     base_url = f"http://127.0.0.1:{port}"
     set_chat_runtime_overrides(
         session_factory_getter=lambda: factory,
-        llm_provider_getter=None,
+        llm_provider_getter=lambda: eval_provider,
         mcp_url=f"{base_url}/mcp",
     )
 

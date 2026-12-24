@@ -274,9 +274,11 @@ export default function ChatPage() {
               const msg = String(data.message || "Something went wrong.");
               setLastFailedMessage(text);
               setError(
-                code === "llm_quota_exhausted"
+                code === "llm_quota_exhausted" || code === "llm_unavailable"
                   ? `Quota / rate limit reached: ${msg}`
-                  : msg
+                  : code === "daily_limit_reached"
+                    ? msg
+                    : msg
               );
             }
           },

@@ -8,13 +8,14 @@ import logging
 import os
 import uuid
 from collections.abc import AsyncIterator, Callable
+from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.agent.llm import LLMProvider
@@ -105,11 +106,40 @@ def diagnostics(request: Request) -> dict[str, Any]:
         "llm_model": settings.llm_model,
         "llm_api_key_configured": bool(settings.llm_api_key and settings.llm_api_key.strip()),
         "llm_base_url_configured": bool(settings.llm_base_url and settings.llm_base_url.strip()),
+        "fallback_llm_configured": bool(
+            settings.fallback_llm_api_key
+            and settings.fallback_llm_api_key.strip()
+            and settings.fallback_llm_model
+            and settings.fallback_llm_model.strip()
+        ),
+        "fallback_llm_model": settings.fallback_llm_model or None,
+        "daily_user_message_cap": settings.daily_user_message_cap,
         "database_connected": db_ok,
         "mcp_internal_url": _resolve_loopback_mcp_url(request),
         "cors_origins_count": len(settings.parsed_cors_allowed_origins),
         "mcp_dns_rebinding_protection": settings.mcp_enable_dns_rebinding_protection,
     }
+
+
+def _check_daily_user_cap(factory: sessionmaker[Session], user_id: uuid.UUID) -> tuple[bool, int, int]:
+    """Return (is_allowed, used_today, cap). Cap <= 0 disables enforcement."""
+    cap = get_settings().daily_user_message_cap
+    if cap <= 0:
+        return True, 0, 0
+    now_utc = datetime.now(timezone.utc)
+    day_start = now_utc.replace(hour=0, minute=0, second=0, microsecond=0)
+    with factory() as session:
+        used = int(
+            session.scalar(
+                select(func.count(ConversationMessage.id)).where(
+                    ConversationMessage.user_id == user_id,
+                    ConversationMessage.role == "user",
+                    ConversationMessage.created_at >= day_start,
+                )
+            )
+            or 0
+        )
+    return used < cap, used, cap
 
 
 @router.post("/chat/stream")
@@ -128,6 +158,32 @@ async def chat_stream(
     mcp_url = _resolve_loopback_mcp_url(request)
     llm_provider = _llm_provider_override() if _llm_provider_override is not None else None
     factory = _session_factory_getter()
+
+    allowed, used_today, cap = _check_daily_user_cap(factory, user.id)
+    if not allowed:
+        async def _cap_stream() -> AsyncIterator[str]:
+            yield _encode_sse(
+                "error",
+                {
+                    "code": "daily_limit_reached",
+                    "message": (
+                        f"You've reached today's friendly limit of {cap} Genie messages "
+                        f"({used_today}/{cap} used). Your limit resets at midnight UTC — "
+                        "please come back tomorrow!"
+                    ),
+                },
+            )
+            yield _encode_sse("done", {"conversation_id": payload.conversation_id})
+
+        return StreamingResponse(
+            _cap_stream(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache, no-transform",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
 
     async def event_generator() -> AsyncIterator[str]:
         queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()

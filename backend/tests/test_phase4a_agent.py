@@ -24,6 +24,8 @@ from app.agent.confirm import (
     parse_ambiguous_quantity_edit,
 )
 from app.agent.llm import (
+    FallbackLLMProvider,
+    LLMError,
     LLMMessage,
     LLMQuotaError,
     LLMStreamEvent,
@@ -798,3 +800,103 @@ def test_blocked_specific_dish_does_not_auto_add_substitute(
     reply = "".join(e["data"]["delta"] for e in events if e["event"] == "text")
     assert "blocked" in reply.lower()
     assert "alternative" in reply.lower()
+
+
+def test_fallback_llm_switches_on_quota_and_503() -> None:
+    """FallbackLLMProvider switches automatically on quota exhaustion or 503, not auth errors."""
+    import asyncio
+
+    class FailingProvider:
+        def __init__(self, exc: Exception) -> None:
+            self.provider_name = "gemini"
+            self.model_name = "primary-model"
+            self._exc = exc
+
+        async def stream_chat(self, *, system_prompt, messages, tools):
+            raise self._exc
+            yield  # pragma: no cover
+
+    async def _collect(provider):
+        return [
+            e
+            async for e in provider.stream_chat(
+                system_prompt="sys", messages=[LLMMessage(role="user", content="hi")], tools=[]
+            )
+        ]
+
+    # 1. Quota exhausted -> falls back seamlessly
+    fb1 = ScriptedLLMProvider(
+        [[LLMStreamEvent(kind="text", text_delta="From fallback."), LLMStreamEvent(kind="done", usage=UsageInfo(5, 3, 8))]]
+    )
+    fb1.provider_name = "openai"
+    fb1.model_name = "openai/gpt-oss-120b"
+    wrapped_quota = FallbackLLMProvider(FailingProvider(LLMQuotaError("quota out")), fb1)
+    events1 = asyncio.run(_collect(wrapped_quota))
+    assert wrapped_quota.used_fallback is True
+    assert wrapped_quota.model_name == "openai/gpt-oss-120b"
+    assert "".join(e.text_delta for e in events1 if e.kind == "text") == "From fallback."
+
+    # 2. HTTP 503 unavailable -> falls back seamlessly
+    fb2 = ScriptedLLMProvider(
+        [[LLMStreamEvent(kind="text", text_delta="Recovered."), LLMStreamEvent(kind="done", usage=UsageInfo(5, 2, 7))]]
+    )
+    fb2.provider_name = "openai"
+    fb2.model_name = "openai/gpt-oss-120b"
+    wrapped_503 = FallbackLLMProvider(
+        FailingProvider(LLMError("llm_unavailable", "503 unavailable")), fb2
+    )
+    events2 = asyncio.run(_collect(wrapped_503))
+    assert wrapped_503.used_fallback is True
+    assert "".join(e.text_delta for e in events2 if e.kind == "text") == "Recovered."
+
+    # 3. Non-retryable auth error -> does NOT swallow or switch
+    fb3 = ScriptedLLMProvider([])
+    wrapped_auth = FallbackLLMProvider(
+        FailingProvider(LLMError("llm_auth_error", "bad key")), fb3
+    )
+    with pytest.raises(LLMError) as exc_info:
+        asyncio.run(_collect(wrapped_auth))
+    assert exc_info.value.code == "llm_auth_error"
+    assert wrapped_auth.used_fallback is False
+
+
+def test_per_user_daily_message_cap(live_agent_server, monkeypatch) -> None:
+    """Per-user daily request cap blocks the N+1th turn with a friendly message without affecting other users."""
+    from app.config import get_settings
+
+    base_url, _, fake_llm = live_agent_server
+    monkeypatch.setattr(get_settings(), "daily_user_message_cap", 2)
+
+    tok_a = httpx2.post(
+        f"{base_url}/api/eval/token",
+        json={"diet": "veg", "allergens": [], "city": "Bengaluru", "budget": 500},
+    ).json()["token"]
+    tok_b = httpx2.post(
+        f"{base_url}/api/eval/token",
+        json={"diet": "veg", "allergens": [], "city": "Bengaluru", "budget": 500},
+    ).json()["token"]
+    headers_a = {"Authorization": f"Bearer {tok_a}"}
+    headers_b = {"Authorization": f"Bearer {tok_b}"}
+
+    for _ in range(3):
+        fake_llm.queue(
+            [LLMStreamEvent(kind="text", text_delta="Hello!"), LLMStreamEvent(kind="done", usage=UsageInfo(5, 2, 7))]
+        )
+
+    # First 2 messages for User A succeed.
+    r1 = httpx2.post(f"{base_url}/api/chat/stream", headers=headers_a, json={"message": "something nice"}, timeout=30.0)
+    assert not any(e["event"] == "error" for e in _parse_sse(r1.text))
+    r2 = httpx2.post(f"{base_url}/api/chat/stream", headers=headers_a, json={"message": "something nice"}, timeout=30.0)
+    assert not any(e["event"] == "error" for e in _parse_sse(r2.text))
+
+    # 3rd message for User A hits daily cap with friendly message.
+    r3 = httpx2.post(f"{base_url}/api/chat/stream", headers=headers_a, json={"message": "something nice"}, timeout=30.0)
+    ev3 = _parse_sse(r3.text)
+    errs3 = [e["data"] for e in ev3 if e["event"] == "error"]
+    assert len(errs3) == 1
+    assert errs3[0]["code"] == "daily_limit_reached"
+    assert "resets at midnight utc" in errs3[0]["message"].lower()
+
+    # User B is completely isolated and unaffected.
+    rb = httpx2.post(f"{base_url}/api/chat/stream", headers=headers_b, json={"message": "something nice"}, timeout=30.0)
+    assert not any(e["event"] == "error" for e in _parse_sse(rb.text))

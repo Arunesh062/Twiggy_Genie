@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import random
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
@@ -19,6 +20,8 @@ from typing import Any, Protocol
 import httpx2
 
 from app.config import get_settings
+
+logger = logging.getLogger(__name__)
 
 
 class LLMError(Exception):
@@ -454,25 +457,99 @@ class OpenAICompatibleProvider:
                 raise LLMError("llm_error", f"LLM request failed: {exc}") from exc
 
 
-def build_default_llm_provider() -> LLMProvider:
-    """Create the configured LLM provider from environment settings."""
+class FallbackLLMProvider:
+    """Wraps a primary LLM provider and switches automatically to a fallback on quota/503."""
+
+    def __init__(self, primary: LLMProvider, fallback: LLMProvider) -> None:
+        self._primary = primary
+        self._fallback = fallback
+        self.provider_name = primary.provider_name
+        self.model_name = primary.model_name
+        self.used_fallback = False
+
+    async def stream_chat(
+        self,
+        *,
+        system_prompt: str,
+        messages: list[LLMMessage],
+        tools: list[ToolSpec],
+    ) -> AsyncIterator[LLMStreamEvent]:
+        emitted_any = False
+        try:
+            async for evt in self._primary.stream_chat(
+                system_prompt=system_prompt,
+                messages=messages,
+                tools=tools,
+            ):
+                if evt.kind == "text" and evt.text_delta:
+                    emitted_any = True
+                yield evt
+            return
+        except LLMError as exc:
+            should_fallback = (
+                not emitted_any
+                and exc.code in ("llm_quota_exhausted", "llm_unavailable")
+            )
+            if not should_fallback:
+                raise
+            logger.warning(
+                "Primary LLM (%s/%s) failed with %s; switching to fallback (%s/%s).",
+                self._primary.provider_name,
+                self._primary.model_name,
+                exc.code,
+                self._fallback.provider_name,
+                self._fallback.model_name,
+            )
+
+        self.used_fallback = True
+        self.provider_name = self._fallback.provider_name
+        self.model_name = self._fallback.model_name
+        async for evt in self._fallback.stream_chat(
+            system_prompt=system_prompt,
+            messages=messages,
+            tools=tools,
+        ):
+            yield evt
+
+
+def build_default_llm_provider(*, api_key_override: str | None = None) -> LLMProvider:
+    """Create the configured LLM provider (plus optional OpenAI-compatible fallback)."""
     settings = get_settings()
     provider = settings.llm_provider.strip().lower()
-    if not settings.llm_api_key:
+    primary_key = api_key_override if api_key_override is not None else settings.llm_api_key
+    if not primary_key:
         raise LLMError("llm_not_configured", "LLM_API_KEY is not configured.")
+
+    primary: LLMProvider
     if provider == "gemini":
-        return GeminiProvider(
-            api_key=settings.llm_api_key,
+        primary = GeminiProvider(
+            api_key=primary_key,
             model=settings.llm_model,
             max_retries=settings.llm_max_retries,
             retry_base_seconds=settings.llm_retry_base_seconds,
         )
-    if provider in ("openai", "openai_compatible"):
-        return OpenAICompatibleProvider(
-            api_key=settings.llm_api_key,
+    elif provider in ("openai", "openai_compatible"):
+        primary = OpenAICompatibleProvider(
+            api_key=primary_key,
             model=settings.llm_model,
             base_url=settings.llm_base_url or "https://api.openai.com/v1",
             max_retries=settings.llm_max_retries,
             retry_base_seconds=settings.llm_retry_base_seconds,
         )
-    raise LLMError("llm_unsupported_provider", f"Unsupported LLM_PROVIDER: '{settings.llm_provider}'.")
+    else:
+        raise LLMError(
+            "llm_unsupported_provider", f"Unsupported LLM_PROVIDER: '{settings.llm_provider}'."
+        )
+
+    fb_key = (settings.fallback_llm_api_key or "").strip()
+    fb_model = (settings.fallback_llm_model or "").strip()
+    if fb_key and fb_model:
+        fb_provider = OpenAICompatibleProvider(
+            api_key=fb_key,
+            model=fb_model,
+            base_url=(settings.fallback_llm_base_url or "https://api.openai.com/v1").strip(),
+            max_retries=settings.llm_max_retries,
+            retry_base_seconds=settings.llm_retry_base_seconds,
+        )
+        return FallbackLLMProvider(primary, fb_provider)
+    return primary
